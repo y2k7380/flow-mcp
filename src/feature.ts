@@ -734,6 +734,9 @@ export function syncFeatureFromJobs(dir: string, jobs: Job[]): boolean {
               ext.credits_spent = eJob.credits;
               changed = true;
             }
+          } else if (eJob?.status === "failed" && sh.status !== "approved" && sh.status !== "failed") {
+            sh.status = "failed";
+            changed = true;
           }
         }
         const restyleJob = jobs.find((j) => j.params.feature_meta?.phase === "restyle" && j.params.feature_meta.shot_id === sh.id && j.status === "done");
@@ -807,6 +810,11 @@ export function summarizeFeature(m: FeatureManifest) {
   }
   if (m.poster_prompt && (!m.poster_path || !existsSync(m.poster_path))) {
     warnings.push(`Movie poster is planned but not generated yet (run flow_feature_shoot phase: "poster", 0 credits).`);
+  }
+  if (m.keyframe_aspect_ratio && m.keyframe_aspect_ratio !== m.aspect_ratio) {
+    warnings.push(
+      `keyframe_aspect_ratio (${m.keyframe_aspect_ratio}) differs from video aspect_ratio (${m.aspect_ratio}); stills used as video first_frame will be cropped/letterboxed unless matched.`,
+    );
   }
   if (m.master_stale && m.master_path && existsSync(m.master_path)) {
     warnings.push("Master cut is stale (shots/scenes changed since it was assembled); re-run flow_feature_assemble scope: 'master'.");

@@ -22,7 +22,7 @@ const { JobQueue } = await import("../dist/queue.js");
 const { splitNarrationText } = await import("../dist/kokoro.js");
 const { assemble, concatReels, defaultClips, voiceTrack } = await import("../dist/assemble.js");
 const { LocalCore, resolveFlowVoice } = await import("../dist/core.js");
-const { composeShotPrompt, loadFeature, syncFeatureFromJobs } = await import("../dist/feature.js");
+const { composeShotPrompt, loadFeature, summarizeFeature, syncFeatureFromJobs } = await import("../dist/feature.js");
 
 const FFMPEG = process.env.FLOW_MCP_FFMPEG ?? "ffmpeg";
 const FFPROBE = process.env.FLOW_MCP_FFPROBE ?? "ffprobe";
@@ -864,7 +864,137 @@ try {
   assert.equal(autoA.channels, 2);
   assert.ok(autoProbe.chapters.length >= 4);
 
-  console.log("All 12 feature-film test suites passed!");
+  // ---------------------------------------------------------------------------
+  console.log("Test 13: Feature-film agent audit fixes (agent continuation + extensions, stale master guard, failed extension sync, aspect warning)...");
+  {
+    const fAuditProj = "AgentAuditRegressions";
+    const fAuditDir = join(outDir, fAuditProj);
+    const fAuditScDir = join(fAuditDir, "scenes", "AUD-S1");
+    mkdirSync(fAuditScDir, { recursive: true });
+    const audClip1 = join(fAuditScDir, "c1.mp4");
+    const audClip2 = join(fAuditScDir, "c2.mp4");
+    await Promise.all([makeClip(audClip1, 0.5, 440), makeClip(audClip2, 0.5, 520)]);
+
+    await core.queue_control({ action: "pause", reason: "Test 13 queue inspection" });
+    const audPlan = await core.feature_plan({
+      project: fAuditProj,
+      title: "Agent Audit Feature",
+      aspect_ratio: "16:9",
+      keyframe_aspect_ratio: "21:9",
+      characters: [{ name: "Kai", look: "Runner in navy windbreaker", flow_asset: "asset:Kai" }],
+      acts: [
+        {
+          id: "act-a",
+          title: "Act A",
+          scenes: [
+            {
+              id: "AUD-S1",
+              title: "Continuous Pursuit",
+              shots: [
+                { id: "A-01", prompt: "Kai sprints past neon lanterns", duration: 10, clip_path: audClip1, flow_title: "Audit-A01", status: "done" },
+                {
+                  id: "A-02",
+                  prompt: "Kai vaults onto the footbridge",
+                  duration: 10,
+                  characters: ["Kai"],
+                  continuation_mode: "agent_exact",
+                  extensions: [{ prompt: "Kai keeps sprinting toward the overpass.", seconds: 5 }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    assert.ok(
+      audPlan.manifest.warnings.some((w) => /keyframe_aspect_ratio \(21:9\) differs from video aspect_ratio \(16:9\)/i.test(w)),
+      "Expected keyframe_aspect_ratio vs aspect_ratio mismatch warning",
+    );
+
+    // Queue agent_exact continuation + Extend hop together
+    const contBatch = await core.feature_shoot({
+      project: fAuditProj,
+      phase: "final",
+      shot_ids: ["A-02"],
+      acknowledge_cost: true,
+      max_shots: 10,
+      max_credits_per_shot: 35,
+      engine: "auto",
+      use_keyframes_as_first_frame: true,
+      auto_1080p_free: true,
+      force_paid_upscale: false,
+    });
+    assert.equal(contBatch.queued, 2, "Expected both continue job and chained extend job");
+    const audQ = JSON.parse(readFileSync(join(homeDir, "queue.json"), "utf8")).jobs;
+    const contJob = audQ.find((j) => j.id === contBatch.jobs[0].id);
+    const contExtJob = audQ.find((j) => j.id === contBatch.jobs[1].id);
+    assert.equal(contJob.params.continue_from, "Audit-A01");
+    assert.equal(contJob.params.continue_mode, "exact");
+    assert.equal(contExtJob.params.extend_from, contJob.id);
+    assert.equal(contExtJob.params.duration, 5);
+
+    for (const j of contBatch.jobs) await core.cancel({ job_id: j.id });
+
+    // Failed extension job syncs shot status to 'failed'
+    syncFeatureFromJobs(fAuditDir, [
+      {
+        id: "ext-fail-1",
+        status: "failed",
+        params: { prompt: "ext", type: "video", max_credits: 30, output_dir: fAuditScDir, file_stem: "x", feature_meta: { project: fAuditProj, phase: "extend", shot_id: "A-02", extension_index: 0 } },
+        files: [],
+        attempts: 1,
+        error: "Simulated extension failure",
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    const failedSummary = summarizeFeature(loadFeature(fAuditDir));
+    assert.ok(failedSummary.failed_shots.includes("A-02"), "Expected failed extension job to surface shot A-02 in failed_shots");
+
+    // Assemble scene, then inject stale shot update and verify master refuses stale scenes until re-assembled
+    await core.feature_plan({
+      project: fAuditProj,
+      acts: [
+        {
+          id: "act-a",
+          title: "Act A",
+          scenes: [
+            {
+              id: "AUD-S1",
+              title: "Continuous Pursuit",
+              shots: [
+                { id: "A-01", prompt: "Kai sprints", clip_path: audClip1, status: "done" },
+                { id: "A-02", prompt: "Kai vaults", clip_path: audClip2, status: "done" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    await core.feature_assemble({ project: fAuditProj, scope: "scene", scene_id: "AUD-S1" });
+    const staleClip = join(fAuditScDir, "c2-v2.mp4");
+    await makeClip(staleClip, 0.5, 620);
+    syncFeatureFromJobs(fAuditDir, [
+      {
+        id: "vid-update-2",
+        status: "done",
+        params: { prompt: "v2", type: "video", max_credits: 24, output_dir: fAuditScDir, file_stem: "c2-v2", feature_meta: { project: fAuditProj, phase: "video", shot_id: "A-02", resolution: "720p" } },
+        files: [staleClip],
+        attempts: 1,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    await assert.rejects(
+      () => core.feature_assemble({ project: fAuditProj, scope: "master" }),
+      /stale scene\(s\)/i,
+    );
+    await core.feature_assemble({ project: fAuditProj, scope: "scene", scene_id: "AUD-S1" });
+    const freshMaster = await core.feature_assemble({ project: fAuditProj, scope: "master" });
+    assert.ok(existsSync(freshMaster.output), "Expected master assembly to succeed after stale scene re-assembly");
+    await core.queue_control({ action: "clear_finished" });
+    await core.queue_control({ action: "resume" });
+  }
+
+  console.log("All 13 feature-film test suites passed!");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

@@ -113,6 +113,10 @@ the first one started drives Flow, and the others pass their requests to it.
 Restart the app, then ask it: *"check my Flow session"*. You should get your plan and credit balance
 back. Everything after that is plain English; you never type tool names.
 
+### Agent skill (recommended)
+
+This repo includes a built-in filmmaker skill at [.agents/skills/flow-feature-filmmaker/SKILL.md](.agents/skills/flow-feature-filmmaker/SKILL.md) (with [tool-cheatsheet.md](.agents/skills/flow-feature-filmmaker/references/tool-cheatsheet.md) and [prompt-architecture.md](.agents/skills/flow-feature-filmmaker/references/prompt-architecture.md)) that teaches MCP agents the 0-credit pre-production workflow, character/voice locks, Omni 1.2 Flash Extend cost optimization, multi-day queue resumption, and hierarchical chaptered mastering. Antigravity discovers `.agents/skills/` inside the workspace automatically.
+
 ---
 
 ## Your first film

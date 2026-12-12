@@ -874,6 +874,18 @@ export class LocalCore implements Core {
         if (!prevJob || prevJob.status !== "done") throw new Error(`continue_from_job: previous clip job (${job.params.continue_from_job}) did not complete.`);
         job.params.continue_from = flowTitleOf(prevJob);
       }
+      if (job.params.feature_meta?.project) {
+        const fm = loadFeature(projectDir(job.params.feature_meta.project));
+        if (fm?.flow_project_id) {
+          const st = await getFlowState(false);
+          const activeId = st.url.match(/\/project\/([0-9a-f-]+)/i)?.[1];
+          if (activeId && activeId.toLowerCase() !== fm.flow_project_id.toLowerCase()) {
+            throw new Error(
+              `Wrong Flow project open in Chrome (expected ${fm.flow_project_url ?? fm.flow_project_id}, currently at ${st.url}). Open the linked Flow project first so characters and assets match.`,
+            );
+          }
+        }
+      }
       if (job.params.upscale_asset) {
         mkdirSync(job.params.output_dir, { recursive: true });
         return downloadAsset(job.params.upscale_asset, join(job.params.output_dir, job.params.file_stem), "upscaled");
@@ -1389,12 +1401,28 @@ export class LocalCore implements Core {
       }
       const existingFlow = await listCharacters().catch(() => []);
       const existingMap = new Map(existingFlow.map((n) => [n.toLowerCase(), n]));
+      const syncCastProfile = (ch: (typeof m.characters)[number]) =>
+        saveCharacterProfile({
+          name: ch.name,
+          look: ch.look,
+          never_change: ch.never_change,
+          personality: ch.personality,
+          voice: resolveFlowVoice(ch.voice),
+          voice_description: ch.voice_description,
+          voice_style: ch.voice_style,
+          kokoro_voice: ch.kokoro_voice,
+          voice_speed: ch.voice_speed,
+          wardrobes: ch.wardrobes,
+          portrait: ch.portrait,
+          sheet_paths: ch.sheet_paths,
+        });
       const created: { name: string; use_as: string; portrait?: string }[] = [];
       for (const ch of targets) {
         const matched = existingMap.get(ch.name.toLowerCase());
         if (matched) {
           ch.flow_asset = `asset:${matched}`;
           if (ch.look) rememberCharacter(ch.name, ch.look);
+          syncCastProfile(ch);
           created.push({ name: ch.name, use_as: ch.flow_asset, portrait: ch.portrait });
           continue;
         }
@@ -1412,6 +1440,7 @@ export class LocalCore implements Core {
         ch.flow_asset = `asset:${ch.name}`;
         if (out.portrait) ch.portrait = out.portrait;
         if (ch.look) rememberCharacter(ch.name, ch.look);
+        syncCastProfile(ch);
         created.push({ name: ch.name, use_as: ch.flow_asset, portrait: ch.portrait });
       }
       saveFeature(dir, m);
@@ -1831,10 +1860,11 @@ export class LocalCore implements Core {
       const autoUpscale = a.phase === "final" && !a.download_quality && a.auto_1080p_free && !hasExts && (duration ?? 8) <= 10;
       const dlQuality = a.download_quality ?? (autoUpscale ? "upscaled" : undefined);
 
+      let baseJob: Job;
       if ((shot.continuation_mode === "agent_exact" || shot.continuation_mode === "agent_likeness") && prevShot) {
         const prevJob = jobByShotId.get(prevShot.id);
         const composed = composeShotPrompt(m, scene, shot, { phase: "video", hasStartFrame: false });
-        const job = this.queue.add({
+        baseJob = this.queue.add({
           prompt: buildScenePrompt({
             prompt: composed.prompt,
             type: "video",
@@ -1853,55 +1883,50 @@ export class LocalCore implements Core {
           file_stem: `shot-${safeId(shot.id)}-${resolution}`,
           feature_meta: { project: m.project, phase: "video", shot_id: shot.id, resolution },
         });
-        shot.video_job_id = job.id;
-        shot.status = "video_queued";
-        jobByShotId.set(shot.id, job.id);
-        jobs.push(job);
-        continue;
-      }
+      } else {
+        const keyframe = a.use_keyframes_as_first_frame && shot.keyframe_path && existsSync(shot.keyframe_path) ? shot.keyframe_path : undefined;
+        const endKeyframe = a.use_keyframes_as_first_frame && shot.end_keyframe_path && existsSync(shot.end_keyframe_path) ? shot.end_keyframe_path : undefined;
+        const prevQueuedJob = prevShot ? jobByShotId.get(prevShot.id) : undefined;
+        const prevClipPath = prevShot?.clip_path && existsSync(prevShot.clip_path) ? prevShot.clip_path : undefined;
 
-      const keyframe = a.use_keyframes_as_first_frame && shot.keyframe_path && existsSync(shot.keyframe_path) ? shot.keyframe_path : undefined;
-      const endKeyframe = a.use_keyframes_as_first_frame && shot.end_keyframe_path && existsSync(shot.end_keyframe_path) ? shot.end_keyframe_path : undefined;
-      const prevQueuedJob = prevShot ? jobByShotId.get(prevShot.id) : undefined;
-      const prevClipPath = prevShot?.clip_path && existsSync(prevShot.clip_path) ? prevShot.clip_path : undefined;
+        let chain_from: string | undefined;
+        let first_frame: string | undefined;
+        if (shot.chain_previous && prevQueuedJob) {
+          chain_from = prevQueuedJob;
+        } else if (shot.chain_previous && prevClipPath) {
+          first_frame = prevClipPath;
+        } else if (keyframe) {
+          first_frame = keyframe;
+        }
 
-      let chain_from: string | undefined;
-      let first_frame: string | undefined;
-      if (shot.chain_previous && prevQueuedJob) {
-        chain_from = prevQueuedJob;
-      } else if (shot.chain_previous && prevClipPath) {
-        first_frame = prevClipPath;
-      } else if (keyframe) {
-        first_frame = keyframe;
-      }
+        const hasStartFrame = Boolean(chain_from || first_frame || endKeyframe);
+        const composed = composeShotPrompt(m, scene, shot, { phase: "video", hasStartFrame });
 
-      const hasStartFrame = Boolean(chain_from || first_frame || endKeyframe);
-      const composed = composeShotPrompt(m, scene, shot, { phase: "video", hasStartFrame });
-
-      const baseJob = this.queue.add({
-        prompt: buildScenePrompt({
-          prompt: composed.prompt,
+        baseJob = this.queue.add({
+          prompt: buildScenePrompt({
+            prompt: composed.prompt,
+            type: "video",
+            reference_images: composed.reference_images,
+            technique: shot.technique,
+            outfit: composed.outfit,
+            on_screen_text: shot.on_screen_text,
+          }),
           type: "video",
-          reference_images: composed.reference_images,
-          technique: shot.technique,
-          outfit: composed.outfit,
-          on_screen_text: shot.on_screen_text,
-        }),
-        type: "video",
-        model,
-        aspect_ratio: m.aspect_ratio,
-        duration,
-        resolution: /veo/i.test(model) ? undefined : resolution,
-        max_credits: a.max_credits_per_shot,
-        first_frame,
-        last_frame: endKeyframe,
-        chain_from,
-        reference_images: !hasStartFrame && composed.reference_images.length ? composed.reference_images : undefined,
-        download_quality: dlQuality,
-        output_dir: scDir,
-        file_stem: `shot-${safeId(shot.id)}-${resolution}`,
-        feature_meta: { project: m.project, phase: "video", shot_id: shot.id, resolution },
-      });
+          model,
+          aspect_ratio: m.aspect_ratio,
+          duration,
+          resolution: /veo/i.test(model) ? undefined : resolution,
+          max_credits: a.max_credits_per_shot,
+          first_frame,
+          last_frame: endKeyframe,
+          chain_from,
+          reference_images: !hasStartFrame && composed.reference_images.length ? composed.reference_images : undefined,
+          download_quality: dlQuality,
+          output_dir: scDir,
+          file_stem: `shot-${safeId(shot.id)}-${resolution}`,
+          feature_meta: { project: m.project, phase: "video", shot_id: shot.id, resolution },
+        });
+      }
       shot.video_job_id = baseJob.id;
       shot.status = "video_queued";
       let latestJobForShot = baseJob;
@@ -2039,7 +2064,18 @@ export class LocalCore implements Core {
     }
 
     // scope === "master"
-    const allActsFresh = m.acts.length > 0 && m.acts.every((act) => !act.stale && act.assembled_path && existsSync(act.assembled_path));
+    if (!m.acts.length) throw new Error("Feature plan has 0 acts; add acts and scenes with flow_feature_plan first.");
+    const allActsFresh = m.acts.every((act) => !act.stale && act.assembled_path && existsSync(act.assembled_path));
+    if (!allActsFresh) {
+      const staleScenes = m.acts.flatMap((act) =>
+        act.scenes.filter((sc) => sc.stale && sc.assembled_path && existsSync(sc.assembled_path)).map((sc) => sc.id),
+      );
+      if (staleScenes.length) {
+        throw new Error(
+          `Master assembly refused: stale scene(s) need re-assembly first (${staleScenes.join(", ")}). Re-run flow_feature_assemble scope='scene' for them.`,
+        );
+      }
+    }
     const reels = allActsFresh
       ? m.acts.map((act) => ({
           file: act.assembled_path!,
