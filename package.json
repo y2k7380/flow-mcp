@@ -4,11 +4,13 @@
   "description": "Local MCP server that drives Google Flow in a dedicated Chrome profile",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node scripts/test-feature.mjs",
+    "test:pipeline": "node scripts/test-pipeline.mjs",
+    "test:live": "node scripts/test-live-free.mjs",
+    "demo": "node scripts/build-prototype.mjs",
     "build": "tsc",
     "start": "node dist/index.js",
-    "login": "node dist/login.js",
-    "studio": "node dist/studio.js"
+    "login": "node dist/login.js"
   },
   "keywords": [],
   "author": "",

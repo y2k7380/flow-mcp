@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { promisify } from "node:util";
@@ -375,16 +375,26 @@ async function voiceSpans(wav: string): Promise<[number, number, number][]> {
   return spans;
 }
 
-// Loudness of a 16 kHz mono 16-bit WAV in 50 ms frames, in dB.
+// Loudness of a 16 kHz mono 16-bit WAV in 50 ms frames, in dB (reads at most the first ~60 s to stay O(1) RAM on multi-hour films).
 const FRAME = 0.05;
 function loudness(wav: string): number[] {
-  const buf = readFileSync(wav);
-  const data = buf.indexOf("data") + 8;
+  const maxBytes = 16000 * 2 * 60 + 4096;
+  const buf = Buffer.allocUnsafe(Math.min(maxBytes, statSync(wav).size));
+  const fd = openSync(wav, "r");
+  let bytesRead = 0;
+  try {
+    bytesRead = readSync(fd, buf, 0, buf.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  const view = buf.subarray(0, bytesRead);
+  const marker = view.indexOf("data");
+  const data = marker >= 0 ? marker + 8 : 44;
   const step = Math.round(16000 * FRAME);
   const out: number[] = [];
-  for (let at = data; at + step * 2 <= buf.length; at += step * 2) {
+  for (let at = data; at + step * 2 <= view.length; at += step * 2) {
     let sum = 0;
-    for (let i = 0; i < step; i++) sum += buf.readInt16LE(at + i * 2) ** 2;
+    for (let i = 0; i < step; i++) sum += view.readInt16LE(at + i * 2) ** 2;
     out.push(10 * Math.log10(sum / step / 32768 ** 2 + 1e-12));
   }
   return out;

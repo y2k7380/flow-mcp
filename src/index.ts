@@ -5,12 +5,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { LocalCore, shapes, type Core } from "./core.js";
 import { PLAYBOOK } from "./playbook.js";
 import { RemoteCore } from "./remote.js";
-import { PORT, startServer } from "./server.js";
+import { startServer } from "./server.js";
 
 const local = new LocalCore();
 const role = await startServer(local);
 const core: Core = role === "client" ? new RemoteCore() : local;
-const studio = role === "none" ? undefined : `http://127.0.0.1:${PORT}`;
 
 const server = new McpServer({ name: "flow-mcp", version: "0.2.0" });
 
@@ -93,7 +92,7 @@ server.registerTool(
     inputSchema: shapes.status,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
-  (args) => reply(core.status(args), { studio, playbook: PLAYBOOK, ...(tasks.size ? { slow_calls: [...tasks.values()].map(({ result, ...t }) => t) } : {}) }),
+  (args) => reply(core.status(args), { playbook: PLAYBOOK, ...(tasks.size ? { slow_calls: [...tasks.values()].map(({ result, ...t }) => t) } : {}) }),
 );
 
 server.registerTool(
@@ -158,7 +157,7 @@ server.registerTool(
   {
     title: "Download existing project media",
     description:
-      "Download media that already exists in the Flow project, without regenerating it (no credits, including 1080p/2K upscales). Matches by the start of the title. `collection` fetches a whole Flow collection as ONE ZIP (originals, each under its own title): agent image batches put their images in a collection named <folder>-<job id> and download it that way.",
+      "Download media that already exists in the Flow project, without regenerating it (no credits for originals and 2K image upscales; 1080p video upscales require a paid plan and are free up to 10 s, then 1 credit/s). Matches by the start of the title. `collection` fetches a whole Flow collection as ONE ZIP (originals, each under its own title): agent image batches put their images in a collection named <folder>-<job id> and download it that way.",
     inputSchema: shapes.download,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
@@ -230,7 +229,7 @@ server.registerTool(
   {
     title: "Create a reusable character",
     description:
-      "Create a reusable Flow character (person, mascot, product) so it looks the same in every scene. Free. Give `describe` and Flow draws the portrait first, or `image` to use a picture you already have; optionally a personality and a stock voice. Afterwards pass 'asset:<name>' in a scene's reference_images.",
+      "Create a reusable Flow character (person, mascot, product) and persist its visual & voice consistency bible (`voice`, `voice_description`, `voice_style`, `kokoro_voice`, `voice_speed`, `never_change`, `wardrobes`) so look and voice stay locked across scenes. Free. Give `describe` and Flow draws the portrait first, or `image` to use a picture you already have. Afterwards pass 'asset:<name>' in a scene's reference_images.",
     inputSchema: shapes.character,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -252,12 +251,24 @@ server.registerTool(
 server.registerTool(
   "flow_new_project",
   {
-    title: "Start a new Flow project",
-    description: "Create a new, empty Google Flow project and open it in the Flow window, optionally with a name - for starting a film or ad from scratch. Free. Characters belong to a project, so make them again in the new one.",
+    title: "Create a Flow & local project",
+    description:
+      "Create a new Google Flow project (free) and open it in the Flow window, optionally creating/linking a local folder under ~/flow-mcp-out/ (`project`) and initializing a starter `feature.json` production bible (`init_feature: true`). Set `local_only: true` to scaffold only the local folder and/or feature bible offline without touching Chrome.",
     inputSchema: shapes.new_project,
     annotations: { openWorldHint: true },
   },
   (args) => reply(patient("flow_new_project", core.new_project(args))),
+);
+
+server.registerTool(
+  "flow_projects",
+  {
+    title: "List local projects",
+    description: "List local film/feature projects under ~/flow-mcp-out/ (including newly created empty projects, linked Flow URLs, feature bible presence, and downloaded media).",
+    inputSchema: shapes.outputs,
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  () => reply(core.outputs()),
 );
 
 server.registerTool(
@@ -288,7 +299,7 @@ server.registerTool(
   {
     title: "Record narration",
     description:
-      "Record narration as an .m4a, free. The default `engine: \"kokoro\"` is Kokoro, a voice that runs on this computer: no key, no daily limit, any length, 28 English voices (flow_voices lists them; default am_michael) and a `speed`. The first Kokoro take downloads its model once (326 MB, about a minute). `engine: \"gemini\"` uses Google AI Studio's text-to-speech (the same voices Flow has, a free key in ~/.flow-mcp/gemini-key, a daily limit, takes a short `style` note); if that limit is used up the line is recorded with Kokoro and the result says so. Neither costs credits. Record a whole narration in one take; flow_assemble can lay it over a film.",
+      "Record narration as an .m4a, free. Pass `character` to lock the saved character's voice, speaking speed, and delivery style automatically across ADR lines. The default `engine: \"kokoro\"` is Kokoro (runs locally, no key, no daily limit, 28 English voices); `engine: \"gemini\"` uses Google AI Studio's voices matching Flow's cast voices and falls back to Kokoro if daily quota runs out.",
     inputSchema: shapes.narrate,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -352,6 +363,137 @@ server.registerTool(
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   (args) => reply(patient("flow_presenter", core.presenter(args))),
+);
+
+server.registerTool(
+  "flow_feature_plan",
+  {
+    title: "Create or update a feature film bible",
+    description:
+      "Create or incrementally update a feature-length film production manifest (feature.json) with global visual style, characters (personality, voice, wardrobes), locations, 14-shape Nano Banana 3 keyframe_aspect_ratio, 2:3 poster_prompt, and acts -> scenes -> shots (supporting end_keyframe_prompt, native Omni 1.2 Flash Extend hops, and agent continuation). Preserves existing files/statuses and returns runtime + credit estimates including Extend savings.",
+    inputSchema: shapes.feature_plan,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  (args) => reply(core.feature_plan(args)),
+);
+
+server.registerTool(
+  "flow_feature_status",
+  {
+    title: "Feature film production dashboard",
+    description:
+      "Check feature-length film progress (poster, locations, start/end keyframes, 360p drafts, 720p finals, 1080p upscales, assembled scenes/acts, master cut, Extend savings warnings, and queue state), or omit project to list all feature film projects.",
+    inputSchema: shapes.feature_status,
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  (args) => reply(core.feature_status(args)),
+);
+
+server.registerTool(
+  "flow_feature_shoot",
+  {
+    title: "Shoot a batch of feature film assets",
+    description:
+      "Drive Google Flow's latest features across a feature film: 'cast' (0-cr native Flow characters), 'locations' (0-cr establishing stills), 'poster' (0-cr 2:3 Nano Banana 3 key art), 'keyframes' (0-cr start & end stills via Flow Agent + Collection ZIP or exact mode), 'draft' (360p), 'final' (720p + auto free 1080p <=10s + native Extend hops), 'restyle' (video-to-video edit), and 'upscale' (free <=10s 1080p upgrade).",
+    inputSchema: shapes.feature_shoot,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  (args) => reply(patient("flow_feature_shoot", core.feature_shoot(args))),
+);
+
+server.registerTool(
+  "flow_feature_assemble",
+  {
+    title: "Assemble feature scene, act, or master",
+    description:
+      "Hierarchically assemble a feature film: scope 'scene' cuts a scene's shots into scenes/<id>.mp4 (using chunked FFmpeg when large); 'act' stitches an act's scenes into acts/<id>.mp4 with dip-to-black transitions and chapters; 'master' stitches the full feature film with title/end cards, optional act intertitles, audio mastering, and embedded MP4 chapters.",
+    inputSchema: shapes.feature_assemble,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  (args) => reply(patient("flow_feature_assemble", core.feature_assemble(args))),
+);
+
+server.registerTool(
+  "flow_queue_control",
+  {
+    title: "Pause, resume, or budget the queue",
+    description:
+      "Control the persistent generation queue across long sessions: check status, pause/resume safely (without cancelling an in-flight shot), clear finished jobs, or set an automatic session credit_limit that pauses the queue once reached.",
+    inputSchema: shapes.queue_control,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  (args) => reply(core.queue_control(args)),
+);
+
+server.registerTool(
+  "flow_shot_explorer",
+  {
+    title: "Nano Banana 3 Shot Explorer",
+    description:
+      "Generate consistent multi-angle cinema stills from a single reference image or character ('asset:<name>') using Nano Banana 3 (0 credits): wide establishing, full-body, medium, close-up, ECU, over-the-shoulder, 3/4, profile, rear follow, bird's-eye, worm's-eye, Dutch angle, and macro insert, with pose lock or natural variation across any of Flow's 14 aspect ratios.",
+    inputSchema: shapes.shot_explorer,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  (args) => reply(core.shot_explorer(args)),
+);
+
+server.registerTool(
+  "flow_character_profile",
+  {
+    title: "Manage character & voice consistency bible",
+    description:
+      "Save, inspect, list, or delete a character's visual & vocal consistency profile (`look`, `never_change` identity anchors, Flow/Gemini `voice`, `voice_description` timbre lock for video clips, `voice_style`, `kokoro_voice`, `voice_speed`, `wardrobes`, `sheet_paths`). Offline and 0 credits — automatically injected into video/still prompts and ADR narration.",
+    inputSchema: shapes.character_profile,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  (args) => reply(core.character_profile(args)),
+);
+
+server.registerTool(
+  "flow_character_sheet",
+  {
+    title: "Generate multi-angle character turnaround sheet",
+    description:
+      "Generate a 0-credit 4-angle turnaround reference sheet (full-body, 3/4 hero, side profile, rear follow) for a saved character using Nano Banana 3 Shot Explorer with pose lock and identity anchors.",
+    inputSchema: shapes.character_sheet,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  (args) => reply(core.character_sheet(args)),
+);
+
+server.registerTool(
+  "flow_character_audit",
+  {
+    title: "Audit character visual & voice consistency",
+    description:
+      "Check all saved character profiles (and optionally a feature film's feature.json shots) for duplicate voice assignments, missing dialogue voice locks, missing text looks on frame-chained shots, missing turnaround sheets, and missing never-change anchors, returning a 0-100 score and fixes.",
+    inputSchema: shapes.character_audit,
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  (args) => reply(core.character_audit(args)),
+);
+
+server.registerTool(
+  "flow_auto_film",
+  {
+    title: "Automatic end-to-end movie maker",
+    description:
+      "Generate a complete movie automatically from a title and one-line premise (Gemini screenplay if ~/.flow-mcp/gemini-key is saved, or built-in 3-act blueprint -> Flow project/cast/locations/poster/keyframes -> free animatic or budgeted 360p/720p shooting -> character-locked Kokoro voiceover -> hierarchical master assembly with chapters -> optional Whisper captions). Check progress with flow_auto_status.",
+    inputSchema: shapes.auto_film,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  (args) => reply(core.auto_film(args)),
+);
+
+server.registerTool(
+  "flow_auto_status",
+  {
+    title: "Check or stop automatic movie generation",
+    description: "Check live progress (stage, percent, log, finished master/captioned MP4 paths) of a flow_auto_film run, or pass action: 'stop' to halt it safely.",
+    inputSchema: shapes.auto_status,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  (args) => reply(core.auto_status(args)),
 );
 
 await server.connect(new StdioServerTransport());

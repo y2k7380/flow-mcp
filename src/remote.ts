@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } fr
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { HOME_DIR } from "./chrome.js";
-import { captionPreviewHere, captionSetupHere, captionsHere, narrateHere, presenterHere, transcribeHere, voicesHere, type Core } from "./core.js";
+import { captionsHere, narrateHere, presenterHere, transcribeHere, voicesHere, type Core } from "./core.js";
 import { stageCopy } from "./flow.js";
 import { PORT, TOKEN_FILE } from "./server.js";
 
@@ -10,7 +10,7 @@ import { PORT, TOKEN_FILE } from "./server.js";
 // EPERM on a reference under ~/Desktop), while this process can. So files there are copied into HOME_DIR/uploads
 // before the job is handed over, and the owner gets that path instead.
 const PROTECTED = ["Desktop", "Documents", "Downloads"].map((d) => join(homedir(), d));
-const FILE_KEYS = new Set(["first_frame", "last_frame", "reference_images", "image"]);
+const FILE_KEYS = new Set(["first_frame", "last_frame", "reference_images", "image", "portrait", "reference_image", "keyframe_path", "clip_path", "narration_path", "music_path", "source", "extra_references", "sheet_paths"]);
 
 function handOver(path: string, seen: Map<string, string>): string {
   if (!isAbsolute(path) || !existsSync(path)) return path;
@@ -45,7 +45,7 @@ export function stageFiles(value: unknown, key = "", seen = new Map<string, stri
   return value;
 }
 
-// Used when another flow-mcp process (Studio or a second Claude client) already owns the Flow tab and queue.
+// Used when another flow-mcp MCP client already owns the Flow tab and queue.
 async function call(method: string, args: unknown): Promise<unknown> {
   const res = await fetch(`http://127.0.0.1:${PORT}/api/${method}`, {
     method: "POST",
@@ -76,17 +76,25 @@ export class RemoteCore implements Core {
   edit = (a: unknown) => call("edit", a);
   extend = (a: unknown) => call("extend", a);
   trash = (a: unknown) => call("trash", a);
-  discard = (a: unknown) => call("discard", a);
-  set_key = (a: unknown) => call("set_key", a);
   continue_shot = (a: unknown) => call("continue_shot", stageFiles(a));
   agent = (a: unknown) => call("agent", stageFiles(a));
   outputs = () => call("outputs", {});
   // Captions, like narration, run here: they never touch the Flow Chrome.
   transcribe = transcribeHere;
-  caption_preview = captionPreviewHere;
   captions = captionsHere;
   presenter = presenterHere;
-  caption_setup = captionSetupHere;
+  feature_plan = (a: unknown) => call("feature_plan", stageFiles(a));
+  feature_status = (a: unknown) => call("feature_status", a);
+  feature_shoot = (a: unknown) => call("feature_shoot", a);
+  feature_assemble = (a: unknown) => call("feature_assemble", a);
+  queue_control = (a: unknown) => call("queue_control", a);
+  explorer_presets = () => call("explorer_presets", {});
+  shot_explorer = (a: unknown) => call("shot_explorer", stageFiles(a));
+  character_profile = (a: unknown) => call("character_profile", stageFiles(a));
+  character_sheet = (a: unknown) => call("character_sheet", stageFiles(a));
+  character_audit = (a: unknown) => call("character_audit", a);
+  auto_film = (a: unknown) => call("auto_film", a);
+  auto_status = (a: unknown) => call("auto_status", a);
 
   // Long waits are split up so no single HTTP request outlives fetch's header timeout.
   async wait(a: { job_ids?: string[]; timeout_seconds: number }): Promise<unknown> {

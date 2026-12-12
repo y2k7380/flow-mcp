@@ -418,16 +418,23 @@ async function pickAspect(page: Page, ratio: string, scope?: Locator): Promise<v
   }
   const current = () => button.getAttribute("aria-label").then((l) => (l ?? "").replace(/^Aspect ratio:\s*/, "").trim());
   if ((await current()) === ratio) return;
-  await button.click();
-  const item = page.getByRole("menuitemradio", { name: new RegExp(`^${ratio.replace(":", "\\:")}(\\s|$)`) }).first();
-  if (!(await item.waitFor({ state: "visible", timeout: 4000 }).then(() => true, () => false))) {
-    const offered = await page.getByRole("menuitemradio").allInnerTexts().catch(() => []);
-    await page.keyboard.press("Escape");
-    throw new Error(`Flow has no ${ratio} aspect ratio here. It offered: ${offered.map((t) => t.replace(/\s+/g, " ").trim()).join(", ")}`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const item = page.getByRole("menuitemradio", { name: new RegExp(`^${ratio.replace(":", "\\:")}(\\s|$)`) }).first();
+    if (!(await item.isVisible().catch(() => false))) {
+      await button.click();
+    }
+    if (!(await item.waitFor({ state: "visible", timeout: 4000 }).then(() => true, () => false))) {
+      const offered = await page.getByRole("menuitemradio").allInnerTexts().catch(() => []);
+      await page.keyboard.press("Escape");
+      throw new Error(`Flow has no ${ratio} aspect ratio here. It offered: ${offered.map((t) => t.replace(/\s+/g, " ").trim()).join(", ")}`);
+    }
+    await item.click({ force: attempt > 0 });
+    for (let t = 0; t < 8; t++) {
+      await pause(page, 250);
+      if ((await current()) === ratio) return;
+    }
   }
-  await item.click();
-  await pause(page, 500);
-  if ((await current()) !== ratio) throw new Error(`Flow did not switch the aspect ratio to ${ratio} (it shows ${await current()}).`);
+  throw new Error(`Flow did not switch the aspect ratio to ${ratio} (it shows ${await current()}).`);
 }
 
 // Image jobs use the newest Nano Banana unless another model is named (the user's call, 2026-10-13: "should always

@@ -48,9 +48,20 @@ export const PLAYBOOK = {
     "For each pitch give: the logline, the opening image, the three beats, the ending, and one sentence on why it hooks. Then let the user pick and generate nothing until they have.",
   ],
   continuity: [
+    "Lock both appearance AND voice with flow_character_profile: save `never_change` identity anchors plus `voice`, `voice_description`, `voice_style`, `kokoro_voice`, and `voice_speed` — every video shot auto-injects voice & anchor locks (even when using start frames where Flow drops character chips), and flow_character_sheet generates a 4-angle turnaround for 0 credits.",
+    "Run flow_character_audit before shooting video to catch duplicate voices, missing dialogue voice locks, or missing text looks on chained shots.",
+    "flow_shot_explorer turns one reference still or character into multi-angle cinema coverage (14 camera angles / 5 packs, 0 credits with Nano Banana 3) for instant first/last frames.",
     "chain_previous: true starts a scene on the last frame of the scene before it, giving one continuous take across clips.",
     "first_frame + last_frame makes Flow animate between two stills; generate both stills as free images first for controlled transitions.",
     "reference_images (max 3) keep a product or person consistent without fixing the first frame.",
     "flow_extend lengthens a clip in place with Flow's own Extend: 3 to 10 s at a time, seamless, into the same clip, so call it again on the same title for a longer single shot (generate a 10 s first segment, then extend it 10 s at a time). Write each extension as what happens next: 'Continue the scene seamlessly for 10 seconds. <who does what, spoken lines in quotes at their moment>. Keep the same style, character design and lighting.' The tool adds the opening and the keep-the-same line if missing. One clear beat per extension, and say what the camera does.",
+  ],
+  feature_film: [
+    "Start a new film cleanly with flow_new_project({ title, project, init_feature: true }) to create/link both the Google Flow project and ~/flow-mcp-out/<project>/feature.json (or pass local_only: true offline); use flow_projects to list existing local/linked projects.",
+    "For feature-length films (30-120+ minutes, hundreds of shots), build a persistent production bible with flow_feature_plan first: define visual_style, keyframe_aspect_ratio (any of Flow's 14 Nano Banana 3 shapes), poster_prompt (2:3), characters (with personality, voice, wardrobes), locations, and acts -> scenes -> shots.",
+    "Maximize 0-credit pre-production before spending video credits: run flow_feature_shoot phase='cast' (creates native Flow characters), phase='locations', phase='poster' (Nano Banana 3 2:3), and phase='keyframes' (engine='auto' uses parallel Flow Agent + Collection ZIP + character/location refs for multi-shot scenes, and exact mode for start->end keyframe pairs).",
+    "To cut costs and get free 1080p Full HD on paid plans, keep base shots <= 10 s and use native Omni 1.2 Flash Extend hops (`extensions: [{ prompt, seconds }]`, 3-10 s each) for seamless 20-60+ s takes instead of >10 s base clips (which cost 2x/sec). phase='final' automatically enables free 1080p upscaling on <= 10 s non-extended clips, and phase='upscale' upgrades existing <= 10 s clips without regenerating.",
+    "Shoot video in daily or budgeted batches using phase='draft' (360p) first with budget_credits and flow_queue_control set_budget; use phase='restyle' for video-to-video relight/weather fixes instead of reshooting, and upgrade approved scenes to phase='final' (720p/1080p). The queue persists in ~/.flow-mcp/queue.json across restarts.",
+    "Assemble hierarchically with flow_feature_assemble: scope='scene' -> scope='act' -> scope='master'. Long scenes assemble in chunks automatically, extended scenes auto-apply watermark_margin=10 when removing watermarks, and act/master assembly preserves Act + Scene MP4 chapters with optional intertitles and dip-to-black transitions.",
   ],
 };

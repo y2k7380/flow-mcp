@@ -2,20 +2,27 @@
 
 From nothing to your first video, step by step. No coding needed.
 
-**What this is:** a free tool that makes videos and images in Google Flow for you, using Flow's own credits.
-It runs on your computer and works Flow's real buttons in its own Chrome window. You can drive it by
-talking to an AI assistant, or click through it yourself in its control panel, **Flow Studio**.
+**What this is:** a free MCP server that makes videos and images in Google Flow for you, using Flow's own credits.
+It runs on your computer and works Flow's real buttons in its own Chrome window whenever you ask your AI assistant
+(Claude, Codex, or Antigravity).
 
 ---
 
 ## 1. What it costs
 
 **Flow itself: free.** All you need is a Google account (a Gmail). Flow gives every account **50 free
-credits a day**; unused credits don't carry over. Stills cost nothing. Video costs 1 credit a second at 360p
-and 3 at 720p, so an 8-second clip is 8 or 24 credits and a free account makes a few clips a day. A paid Google
-AI plan adds more credits and unlocks 1080p downloads.
+credits a day**; unused credits don't carry over. Stills cost nothing (Nano Banana 3 is the default, in 14 shapes).
+Video on Omni 1.2 Flash costs 1 credit a second at 360p and 3 at 720p up to 10 seconds (clips past 10 s, up to 15 s,
+cost double per second), so an 8-second clip is 8 or 24 credits and a free account makes a few clips a day.
+A paid Google AI plan (Plus / Pro / Ultra) adds monthly credits and unlocks **Extend** and **1080p downloads**
+(free up to 10 s, then 1 credit/s).
 
-**An AI assistant: optional, and you only need one.**
+**Optional free key (`~/.flow-mcp/gemini-key`):** If you save a free Google AI Studio key in
+`~/.flow-mcp/gemini-key` (`chmod 600`) or set `GEMINI_API_KEY`, `flow_auto_film` uses Gemini to write a custom
+3-act screenplay and `flow_narrate` can use Google narrator voices. Without a key, `flow_auto_film` falls back
+to its built-in 3-act blueprint and `flow_narrate` uses local Kokoro voices for free.
+
+**An AI assistant: you only need one.**
 
 | Assistant | Cost | Sets everything up for you? |
 |---|---|---|
@@ -23,7 +30,6 @@ AI plan adds more credits and unlocks 1080p downloads.
 | **Codex** (OpenAI) | A free ChatGPT account gets a small allowance; more with ChatGPT Plus | Yes: follow **Setup A** |
 | **Claude Code** (or the **Code** tab in the Claude app) | Needs a paid Claude plan (Pro or higher) | Yes: follow **Setup A** |
 | **The Claude app's Chat tab** | Free | No: follow **Setup B**, then connect it |
-| **No assistant, just Flow Studio** | Free | No: follow **Setup B** |
 
 Prices and limits change; check each company's own page.
 
@@ -67,7 +73,7 @@ desktop app."* Then quit the Claude app completely and reopen it.
 
 ## Setup B: do it yourself
 
-For the free Claude app (Chat tab), or for using Flow Studio with no assistant at all. You copy and paste
+For the free Claude app (Chat tab), or setting up manually. You copy and paste
 a few commands into **Terminal** (Mac) or **PowerShell** (Windows).
 
 ### B1. Install the helpers
@@ -137,8 +143,6 @@ the window open. The sign-in is remembered.
 
 ### B4. Connect the Claude app (Chat tab)
 
-Skip this if you'll only use Flow Studio.
-
 1. In the Claude app: **Settings** → **Developer** → **Edit Config**. It shows you a file called
    `claude_desktop_config.json`. Open it in a text editor.
 2. Paste this in, using the full path to your `flow-mcp` folder. If the file already has an
@@ -166,12 +170,7 @@ Nothing needs to run all the time.
 | | Starts | Stops |
 |---|---|---|
 | **The Flow tools in your assistant** | By themselves, when the assistant app opens | When you quit the app |
-| **Flow Studio, the control panel** | While your assistant is open: go to **http://127.0.0.1:8787** in your browser. Without one: double-click **Flow Studio.command** (Mac) or **Flow Studio.cmd** (Windows) in the `flow-mcp` folder, and it opens the panel for you | When you quit the assistant, or close the Flow Studio window you started |
 | **The Flow Chrome window** | `npm run login`, or by itself when the tool needs Flow | Close it any time; keep it open while something is being made |
-
-So Flow Studio is only running while your assistant is open, or while its own window is. If the panel says
-*"Not connected"*, start it again. On a Mac, if double-clicking the launcher says it *"can't be opened"*,
-right-click it → **Open**, or run `npm run studio` in the `flow-mcp` folder.
 
 ---
 
@@ -190,8 +189,8 @@ asks before spending.
 
 Everything you make is saved in the **flow-mcp-out** folder in your home folder.
 
-**No assistant?** Open Flow Studio and work through its tabs from left to right: Cast, Frames, Shots,
-Voice, Restyle, Cut, Captions.
+For fully automatic one-prompt movie creation, ask your assistant:
+> *"Make an automatic free animatic movie titled 'Neon Horizon' about a courier in Neo Seoul using `flow_auto_film`."*
 
 ---
 

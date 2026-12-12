@@ -1,6 +1,6 @@
-# Flow Studio: what it is and what it does
+# Flow MCP: what it is and what it does
 
-*A plain-English guide. Written 20 September 2026.*
+*A plain-English guide. Updated 12 December 2026.*
 
 ---
 
@@ -17,8 +17,8 @@ the ordinary traffic between that Chrome window and Google.
 Three abbreviations you'll see, spelled out once:
 
 - **MCP: Model Context Protocol.** The standard that lets an AI assistant use
-  outside tools. Claude uses it, and so does Codex, OpenAI's coding assistant.
-  The program on your computer speaks it, which is how either one can operate
+  outside tools. Claude, Codex (OpenAI's coding assistant), and Antigravity
+  (Google's coding app) all speak it, which is how any of them can operate
   Flow on your behalf.
 - **CDP: Chrome DevTools Protocol.** A remote-control channel that Chrome
   already ships with, normally used by developers to inspect pages. The program
@@ -29,7 +29,7 @@ Three abbreviations you'll see, spelled out once:
 
 ### How a request travels
 
-1. You ask Claude or Codex for something, or you click a button in the control panel.
+1. You ask Claude, Codex, or Antigravity for something via MCP.
 2. The program on your computer receives it and works out the exact steps.
 3. It drives the private Chrome window: typing the prompt, choosing the
    settings, pressing generate, waiting, and saving the finished file to
@@ -47,34 +47,50 @@ logins and tabs stay untouched.
   longer (making a character, a high-quality download, waiting on a video). So a slow step answers within
   about 45 seconds with a ticket number, carries on in the background, and the assistant collects the
   result with that ticket. It hasn't been tried with Codex yet.
+- **Antigravity**: Google's coding app. It uses the same MCP setup and task-ticket flow.
 - **Other apps that support MCP**, like Cursor and VS Code, use the same setup.
 - **Not ChatGPT in the browser or the ChatGPT app.** Those can only reach tools on the internet, and this
   one has to run on your own computer, because it drives the Chrome window there.
-- **No assistant at all**: the control panel does everything on its own.
 
 Mac is the tested platform. Windows support is new and hasn't been tried on a real PC yet.
 
 ---
 
-## The toolkit: 20 tools
+## Current Flow models & credits (December 2026)
+
+- **Stills (0 credits)**: **Nano Banana 3** is the default (drawn at 2K, all 14 shapes). **Nano Banana 2.1** (all 14 shapes) and **Nano Banana 2 Lite** (5 classic shapes) are also free when named. **Nano Banana Pro** leaves Flow on 22 December 2026.
+- **Video**: **Omni 1.2 Flash** is Flow's default (3–15 seconds: 360p is 1 credit/s up to 10 s then 2 credits/s; 720p is 3 credits/s up to 10 s then 6 credits/s). **Veo 3.1 - Lite** is 10 credits for a fixed 8 seconds. (*Omni 1.1 Flash*, *Veo 3.1 Fast*, and *Veo 3.1 Quality* were retired on 5 December 2026.)
+- **Plans**: Any Google account gets **50 free credits a day** (unused credits do not roll over). Paid Google AI plans (**Plus** +200/mo, **Pro** +1,000/mo, **Ultra** +10,000–25,000/mo) add monthly credits and unlock **Extend** and **1080p/4K downloads**.
+
+---
+
+## The toolkit: 35 MCP tools
 
 ### Getting set up
 
 | Name | What it does |
 |---|---|
 | **Session Check** | Are you signed in, which plan, how many credits are left, what's running right now |
+| **New Project** (`flow_new_project`) | Creates a new empty Flow project and opens it in the Flow window, free, optionally initializing a local `feature.json` bible (`flow_projects` lists local projects) |
 | **Progress Watcher** | Waits and reports as each shot finishes |
+| **Queue Control** | Pauses or resumes the persistent generation queue across days/restarts, clears finished items, or sets a session credit budget cap |
 | **Cancel** | Drops something that hasn't started yet |
 | **Retry Failed** | Re-runs anything that failed, with the same settings and file names |
+
+### Automatic film mode
+
+| Name | What it does |
+|---|---|
+| **Auto Film** (`flow_auto_film`, `flow_auto_status`) | Fully automatic end-to-end movie maker from a title and one-line premise: writes a 3-act screenplay (via Gemini API key or built-in blueprint), creates Flow cast/locations/poster/keyframes, shoots a 0-credit animatic or budgeted 360p/720p clips, records character-locked voiceover, masters chaptered MP4s, and burns Whisper captions |
 
 ### Making things
 
 | Name | What it does |
 |---|---|
-| **Shot Builder** | The main one. Makes a still or a video clip for each scene: opening frame, closing frame, up to three look references, continue-from-last-clip, a camera move, aspect ratio, length and quality. Before spending a single credit it reads the price Flow itself quotes and stops if it's over your limit |
-| **Bulk Storyboard** | Hands up to 50 stills to Flow's own assistant, which draws them all at once in about a minute. Free |
+| **Shot Builder** | The main one. Makes a still (Nano Banana 3 default, free, 14 image shapes) or a video clip (16:9 or 9:16; Omni 1.2 Flash 3–15 s or Veo 3.1 - Lite 8 s) for each scene: opening frame, closing frame, up to three look references, continue-from-last-clip, a camera move, aspect ratio, length and quality. Before spending a single credit it reads the price Flow itself quotes and stops if it's over your limit |
+| **Bulk Storyboard** | Hands up to 50 stills to Flow's Agent mode, which draws them all in parallel (free). Reusable character, place, and object references can be attached once (`+`) and assigned per scene, and the finished set comes down together as one ZIP via a Flow collection |
 | **Continue a Shot** | Picks up on the real last frame of a clip you already made, so the two play as one unbroken take and you cannot see the join. This is how you follow someone across a cut without them changing |
-| **Extend a Shot** | Makes a clip you already have longer, 3 to 10 seconds at a time, carrying straight on from where it ends. Do it again and again for one long continuous shot. It reads Flow's price first and stops if it's over your limit. Google needs a paid AI plan for this one |
+| **Extend a Shot** | Makes a clip you already have longer, 3 to 10 seconds at a time, carrying straight on from where it ends. Do it again and again for one long continuous shot. It reads Flow's price first (1 credit/s at 360p, 3 credits/s at 720p) and stops if it's over your limit. Google needs a paid AI plan for this one |
 | **Restyle Clip** | Takes a clip you already made and changes it: relight it, change the weather, swap a background. Costs about 20 credits, and Flow shows no price beforehand, so this one always asks you first |
 | **Camera Move Library** | 39 ready-written camera directions: 360° orbit, crash zoom, pull-back reveal, drone fly-through, seamless loop, match cut, logo resolve, and more |
 
@@ -92,49 +108,35 @@ This is a limit in Flow itself, not something we can program around. The exact j
 | **Character Maker** | Creates a reusable character from a description (Flow draws the portrait, free) or from a picture you already have. Can carry a personality and a voice |
 | **Character Editor** | Changes how an existing character looks without starting over, and saves the new portrait. Keeps the name, voice and personality, so every future scene picks up the new look. Flow draws these pictures wide, so it is always told to keep just one figure; otherwise it fills the frame with copies |
 | **Cast List** | Shows who you've got |
+| **Character Consistency & Sheets** | Save visual & vocal locks (`flow_character_profile`), draw 0-credit 4-angle turnaround sheets (`flow_character_sheet`), or audit cast/shot consistency (`flow_character_audit`), plus multi-angle Nano Banana 3 camera exploration (`flow_shot_explorer`) |
 
 ### Your library
 
 | Name | What it does |
 |---|---|
 | **Library Browser** | Everything sitting in your Flow project |
-| **Free Re-download** | Pulls any of it back onto your computer at no cost, including the free upgrade to 1080p for video or 2K for stills. A scene comes down as one finished film, not a pile of loose clips |
+| **Free Re-download** | Pulls originals (including a whole Flow collection as one ZIP, or a scene as one stitched film) and 2K stills back onto your computer at no cost. 1080p video upscaling requires a paid Google AI plan and is free up to 10 s, then 1 credit/s |
 | **Move to Flow's Trash** | Clears things out of your Flow project. Flow keeps them in its Trash, where you can restore them. Nothing is ever deleted for good, and nothing on your computer is touched |
 
 ### Sound and final cut
 
 | Name | What it does |
 |---|---|
-| **Voiceover Recorder** | Narration for free, at any length. Either Google AI Studio's text-to-speech (the same voices Flow has, and you can tell it *how* to read the line; keep that note short) or a voice already on your computer (macOS voices on a Mac, Windows' own voices on a PC) |
+| **Voiceover Recorder** | Narration for free, at any length. **Kokoro** is the default (28 English voices running locally on your computer, no API key, speed control, 326 MB one-time model download), or **Google AI Studio** text-to-speech (the same voices Flow has, plus a short style note; falls back to Kokoro if the daily limit runs out) |
 | **Voice List** | Every narrator available to you |
 | **Captions** | Puts the spoken words on screen, the way short-form videos do, on wide or vertical videos. Your computer listens to the video with whisper.cpp, a free speech-to-text program, and times every word itself; nothing is uploaded. Five styles: big capitals where the word being said lights up, a coloured block behind the word being said, words appearing as they're said, classic subtitles, and white words on a dark band. Each can use normal letters, ALL CAPITALS or all lowercase. Works in about 100 languages, including Japanese and Chinese (written without spaces) and Arabic and Hebrew (right to left). Also writes a subtitle file for YouTube |
 | **Word Finder** | Listens to any video or audio on your computer and writes down every word with the moment it is said. Free, nothing uploaded. Used to check a voice take said the right words, and to cut it into lines |
-| **Film Cutter** | Joins clips into one film using FFmpeg, a free video toolkit: the clips you made, or any video you pick, in the order you choose. Lays the narration on top, adds a looping music bed, and lets you turn the clips' own sound down so it doesn't drown out the voice. Sizes everything to match your best clip, and can hold the last frame if the voice runs longer than the footage. A narration can also be placed line by line, so each sentence lands exactly when its title appears |
+| **Talking Presenter** | Builds an explainer from a single talking-presenter clip (like an avatar video), cutting between full frame and a corner circle over B-roll footage while keeping the presenter's voice continuous (local, free) |
+| **Film Cutter** | Joins clips into one film using FFmpeg, a free video toolkit: the clips you made, or any video you pick, in the order you choose (automatically chunking large clip counts so long films assemble reliably, with optional MP4 chapter markers). Lays the narration on top, adds a looping music bed with optional automatic ducking under speech, lets you turn the clips' own sound down, removes Flow's corner watermark if requested, and can hold/fade the last frame if the voice runs longer than the footage. A narration can also be placed line by line, so each sentence lands exactly when its title appears |
 
----
+### Feature-length films
 
-## The control panel
-
-A web page served by that same program, reachable only from your own computer.
-Start it by double-clicking **Flow Studio.command** (Mac) or **Flow Studio.cmd** (Windows) in the project folder.
-
-Eight tabs, in the order you'd use them:
-
-1. **Cast**: make characters and pick who's in the scene
-2. **Frames**: free key stills to lock the look before spending anything
-3. **Shots**: the paid clips, with a credit ceiling you set, and the card that carries on from a clip you already made
-4. **Voice**: record the narration, free. Your saved narrations are listed here, so you can play them back or delete the ones you don't want. This is also where you paste your free Google AI Studio key. It's checked with Google and saved only on your computer, so you never have to put it in a chat
-5. **Restyle**: change a clip you already have
-6. **Cut**: join everything into a finished film. Pick the videos you want, in order (ones you made, or any video you upload), then add a narration and music, and turn the clips' own sound down so the voice sits on top
-7. **Captions**: put the words on screen. Pick a video, the language spoken in it (or let it work that out) and a style, choose where the words sit (bottom, middle, top, or tap the preview to put them exactly where you want), how big they are, normal, capital or lowercase letters, and the highlight colour, and you see the result on a real frame of your video before making it. If the computer misheard a word, fix it in the text and the timing stays right; press Enter wherever you want a new caption to start. The first time you pick a video, it downloads a free speech model by itself, once: 148 MB for English, 574 MB for any other language
-8. **Library**: browse what Flow is holding, pull it back for free, or move things to Flow's Trash
-
-Progress and a gallery of your saved work sit alongside. The gallery shows stills or clips on the tabs where you'd use them, and on a wide screen each side scrolls on its own.
-
-**Two kinds of delete, so you always know what you're removing:**
-
-- **Move to the Mac's Trash** (the **Recycle Bin** on Windows): takes a film, a still or a narration off your computer. Put it back from the Trash if you change your mind.
-- **Move to Flow's Trash**: in the Library tab. Takes it out of your Flow project only; anything you've already downloaded stays on your computer. Restore it from Trash in Flow.
+| Name | What it does |
+|---|---|
+| **Feature Bible** | Creates or updates a persistent multi-act film manifest (`feature.json`) with global visual style, 14-shape Nano Banana 3 keyframes, 2:3 poster, characters (voice, personality, wardrobes), locations, acts, scenes, and shots (including start+end keyframes and native Omni 1.2 Extend long takes), plus runtime and 360p/720p estimates |
+| **Feature Dashboard** | Shows progress across poster, locations, start/end keyframes, 360p drafts, 720p finals, 1080p upscales, assembled scenes/acts, master cut, Extend cost-saving tips, and queue state |
+| **Feature Shooter** | Automates Flow's latest features for long films: free native Cast creation, 2:3 movie poster, location stills, parallel Flow Agent start/end keyframes (with 1-ZIP Collection download), 360p drafts, 720p finals (with automatic free 1080p ≤10 s and seamless native Extend hops), video-to-video Restyle, and batch 1080p upscaling |
+| **Feature Assembler** | Cuts finished shots into scenes, stitches scenes into acts, and masters the complete feature film with title/end cards, optional act intertitles, dip-to-black transitions, loudness leveling, and Act + Scene MP4 chapters |
 
 ---
 
@@ -165,11 +167,11 @@ only falls back to one-at-a-time as a last resort.
 
 | Film | What it shows off |
 |---|---|
-| **The Lamplighter**: 30 seconds, 1080p, narrated | The whole chain end to end: a character, three matching key frames, three 10-second shots that flow into each other, free narration, and a final cut with no frozen ending. 45 credits |
+| **The Lamplighter**: 30 seconds, 1080p, narrated | The whole chain end to end: a character, three matching key frames, three 10-second shots that flow into each other, free narration, and a final cut with no frozen ending. 45 credits (under Flow's earlier Omni 1.1 pricing, retired Dec 2026) |
 | **Obstacles** | Sticky the stick figure, opening-to-closing-frame animation, three narrator voices compared |
 | **NYC Flight** | A 10-second drone shot that begins exactly where an earlier clip ended |
 | **Welcome to America** | Earth from space down to the Statue of Liberty, a pin drop, and a text reveal |
-| **Desk Take**: 20 seconds, 1080p | You, from your own Flow avatar, talking to camera in two shots. The second one starts on the exact last frame of the first, so it plays as one continuous take. 30 credits |
+| **Desk Take**: 20 seconds, 1080p | You, from your own Flow avatar, talking to camera in two shots. The second one starts on the exact last frame of the first, so it plays as one continuous take. 30 credits (under Flow's earlier Omni 1.1 pricing, retired Dec 2026) |
 
 ---
 
@@ -186,7 +188,6 @@ only falls back to one-at-a-time as a last resort.
 - Add captions in the short-form style, to wide or vertical videos
 - Restyle footage you already paid for
 - Re-download at higher quality for nothing
-- Run all of it from the panel, without any AI assistant involved
 
 **Not covered:** Flow's own clip-stitching (the cut happens on your computer
 instead), its "improve prompt" button, and 4K, which your plan blocks.
@@ -208,7 +209,6 @@ The same goes for a job that seems to vanish while it is running. What Flow is h
 | The program | `~/flow-mcp` |
 | Finished films and stills | `~/flow-mcp-out/<project name>` |
 | The private Chrome profile | `~/.flow-mcp/chrome-profile` |
-| The control panel | Started by **Flow Studio.command** (Mac) or **Flow Studio.cmd** (Windows), opens on your computer only |
 | Sign in to Flow by hand | `npm run login` in the project folder |
 
 Your Google password is never typed by the program; you sign in yourself, once,

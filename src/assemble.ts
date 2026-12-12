@@ -11,6 +11,26 @@ const run = promisify(execFile);
 const FFMPEG = process.env.FLOW_MCP_FFMPEG ?? "ffmpeg";
 const FFPROBE = process.env.FLOW_MCP_FFPROBE ?? "ffprobe";
 
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+export interface ChapterMark {
+  title: string;
+  start: number;
+  end?: number;
+}
+
 export interface AssembleOptions {
   dir: string;
   clips?: string[];
@@ -40,6 +60,7 @@ export interface AssembleOptions {
   // Hold the last frame this long at the end, fading to black over its last `fade` seconds.
   end_hold?: { seconds: number; fade?: number };
   size?: string;
+  chapters?: ChapterMark[];
 }
 
 interface ClipInfo {
@@ -229,13 +250,15 @@ async function probe(file: string): Promise<ClipInfo> {
 
 // Clips are normally scene-NN.mp4, but a film can also be cut from clips pulled out of Flow (clip-NN) or restyled
 // ones (edit-NN). Narration takes and previously assembled films are never treated as footage.
-function defaultClips(dir: string): string[] {
+const naturalSort = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+
+export function defaultClips(dir: string): string[] {
   if (!existsSync(dir)) {
     throw new Error(`There's no "${basename(dir)}" folder in your films yet. Add clips with "Upload a video" or "From my films", or type the name of a folder that already has clips in it.`);
   }
-  const files = readdirSync(dir).filter((f) => /\.mp4$/i.test(f) && !/^narration-/i.test(f));
+  const files = readdirSync(dir).filter((f) => /\.mp4$/i.test(f) && !/^narration-/i.test(f)).sort(naturalSort);
   const numbered = new Map<string, string>();
-  for (const f of files.sort()) {
+  for (const f of files) {
     const key = f.match(/^((?:scene|clip|edit)-\d+)(-v\d+)?\.mp4$/i)?.[1];
     if (key && !numbered.has(key)) numbered.set(key, join(dir, f));
   }
@@ -245,6 +268,23 @@ function defaultClips(dir: string): string[] {
     .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs }))
     .sort((a, b) => a.t - b.t)
     .map((x) => join(dir, x.f));
+}
+
+function escapeMeta(s: string): string {
+  return s.replace(/[\\=;#\n\r]/g, (ch) => (ch === "\n" || ch === "\r" ? " " : `\\${ch}`));
+}
+
+export function writeChapterMetadata(chapters: ChapterMark[], totalDuration: number, file: string): void {
+  const sorted = [...chapters].sort((a, b) => a.start - b.start);
+  const lines = [";FFMETADATA1"];
+  for (let i = 0; i < sorted.length; i++) {
+    const c = sorted[i];
+    const startMs = Math.max(0, Math.round(c.start * 1000));
+    const fallbackEnd = i + 1 < sorted.length ? sorted[i + 1].start : totalDuration;
+    const endMs = Math.max(startMs + 1, Math.round((c.end ?? fallbackEnd) * 1000));
+    lines.push("[CHAPTER]", "TIMEBASE=1/1000", `START=${startMs}`, `END=${endMs}`, `title=${escapeMeta(c.title)}`);
+  }
+  writeFileSync(file, lines.join("\n") + "\n", "utf8");
 }
 
 // Pulls the spoken track out of a generated clip so Flow's voices can be used as narration.
@@ -312,12 +352,47 @@ export async function voiceTrack(lines: VoiceLine[], out: string): Promise<{ fil
       if (next && p.at + p.seconds > next.at + 0.02) warnings.push(`Line ${i + 1} runs ${(p.at + p.seconds - next.at).toFixed(2)} s into line ${i + 2}.`);
       if (lines[i].max_seconds && p.seconds > lines[i].max_seconds! + 0.02) warnings.push(`Line ${i + 1} still needs ${p.seconds} s after speeding up as far as sounds natural (1.25x).`);
     });
-    filters.push(lines.length > 1 ? `${lines.map((_, i) => `[l${i}]`).join("")}amix=inputs=${lines.length}:duration=longest:dropout_transition=0:normalize=0[a]` : "[l0]anull[a]");
-    // Plain PCM: an AAC .m4a written from delayed, mixed lines came out unreadable ("Cannot calculate dts entry length"),
-    // and this file is only a step on the way to the film.
-    args.push("-filter_complex", filters.join(";"), "-map", "[a]", "-c:a", "pcm_s16le", out);
+    const VOICE_BATCH = 32;
     try {
-      await run(FFMPEG, args, { maxBuffer: 32 * 1024 * 1024 });
+      if (lines.length <= VOICE_BATCH) {
+        filters.push(lines.length > 1 ? `${lines.map((_, i) => `[l${i}]`).join("")}amix=inputs=${lines.length}:duration=longest:dropout_transition=0:normalize=0[a]` : "[l0]anull[a]");
+        // Plain PCM: an AAC .m4a written from delayed, mixed lines came out unreadable ("Cannot calculate dts entry length"),
+        // and this file is only a step on the way to the film.
+        args.push("-filter_complex", filters.join(";"), "-map", "[a]", "-c:a", "pcm_s16le", out);
+        await run(FFMPEG, args, { maxBuffer: 32 * 1024 * 1024 });
+      } else {
+        const batches: string[] = [];
+        for (let start = 0; start < lines.length; start += VOICE_BATCH) {
+          const end = Math.min(lines.length, start + VOICE_BATCH);
+          const count = end - start;
+          const bArgs: string[] = ["-y"];
+          const bFilters: string[] = [];
+          for (let j = 0; j < count; j++) {
+            const i = start + j;
+            const speed = lAt(lines[i], cuts[i].seconds);
+            const seconds = cuts[i].seconds / speed;
+            const delay = Math.round(Math.max(0, lines[i].at) * 1000);
+            bArgs.push("-i", cuts[i].file);
+            bFilters.push(
+              `[${j}:a]${speed > 1.001 ? `atempo=${speed.toFixed(3)},` : ""}loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000` +
+                `,afade=t=in:d=0.02,afade=t=out:st=${Math.max(0, seconds - 0.04).toFixed(3)}:d=0.04,adelay=${delay}|${delay}[l${j}]`,
+            );
+          }
+          bFilters.push(count > 1 ? `${Array.from({ length: count }, (_, j) => `[l${j}]`).join("")}amix=inputs=${count}:duration=longest:dropout_transition=0:normalize=0[a]` : "[l0]anull[a]");
+          const batchFile = join(work, `batch-${String(batches.length).padStart(3, "0")}.wav`);
+          bArgs.push("-filter_complex", bFilters.join(";"), "-map", "[a]", "-c:a", "pcm_s16le", batchFile);
+          await run(FFMPEG, bArgs, { maxBuffer: 32 * 1024 * 1024 });
+          batches.push(batchFile);
+        }
+        const mArgs: string[] = ["-y"];
+        batches.forEach((b) => mArgs.push("-i", b));
+        mArgs.push(
+          "-filter_complex",
+          `${batches.map((_, i) => `[${i}:a]`).join("")}amix=inputs=${batches.length}:duration=longest:dropout_transition=0:normalize=0[a]`,
+          "-map", "[a]", "-c:a", "pcm_s16le", out,
+        );
+        await run(FFMPEG, mArgs, { maxBuffer: 32 * 1024 * 1024 });
+      }
     } catch (err) {
       const e = err as NodeJS.ErrnoException & { stderr?: string };
       throw new Error(e.code === "ENOENT" ? `ffmpeg is not installed (${FFMPEG_HINT}).` : `ffmpeg could not build the voice track: ${(e.stderr ?? String(e)).slice(-400)}`);
@@ -326,6 +401,10 @@ export async function voiceTrack(lines: VoiceLine[], out: string): Promise<{ fil
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+function lAt(l: VoiceLine, seconds: number): number {
+  return l.max_seconds && seconds > l.max_seconds ? Math.min(1.25, seconds / l.max_seconds) : 1;
 }
 
 // A music level that changes over the film, as one ffmpeg volume expression of straight lines between the given points.
@@ -352,7 +431,7 @@ export async function assemble(o: AssembleOptions): Promise<{ output: string; cl
 
   // Trimming lives here, so a dead second at the start of a take or an awkward pause at its end never needs a
   // separate editor. The window is clamped to the clip, so a slightly long "to" is harmless.
-  let infos = await Promise.all(clips.map(probe));
+  let infos = await mapLimit(clips, 8, (c) => probe(c));
   const windows = clips.map((_, i) => {
     const t = o.trims?.[i];
     const from = Math.min(Math.max(0, t?.from ?? 0), Math.max(0, infos[i].duration - 0.2));
@@ -428,164 +507,296 @@ export async function assemble(o: AssembleOptions): Promise<{ output: string; cl
   const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
   const width = even(asked ? Number(asked[1]) : biggest.width);
   const height = even(asked ? Number(asked[2]) : biggest.height);
-  const args: string[] = ["-y"];
-  clips.forEach((clip, i) => {
-    const win = windows[i];
-    if (win.trimmed) args.push("-ss", win.from.toFixed(3), "-t", (win.to - win.from).toFixed(3));
-    args.push("-i", clip);
-  });
-  const filters: string[] = [];
-  // The clips' own sound used to play at full volume no matter what, drowning a narration laid on top. Music already
-  // had its own level; the clips now do too.
+  const totalDuration = infos.reduce((sum, i) => sum + i.duration, 0) + hold;
   const clipVolume = Math.min(1, Math.max(0, o.clip_volume ?? 1));
   const edges = (i: number) => {
     const { fadeIn, fadeOut } = windows[i];
     return (fadeIn > 0 ? `,afade=t=in:d=${fadeIn.toFixed(3)}` : "") +
       (fadeOut > 0 ? `,afade=t=out:st=${Math.max(0, infos[i].duration - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}` : "");
   };
-  const blurs = await Promise.all(
-    clips.map((clip, i) => (i > 0 && windows[i].soften > 0 ? matchSoftness(clips[i - 1], windows[i - 1].to, clip, windows[i].from) : Promise.resolve(0))),
+  const blurs = await mapLimit(
+    clips,
+    8,
+    (clip, i) => (i > 0 && windows[i].soften > 0 ? matchSoftness(clips[i - 1], windows[i - 1].to, clip, windows[i].from) : Promise.resolve(0)),
   );
-  infos.forEach((info, i) => {
-    const freeze = hold > 0.05 && i === infos.length - 1 ? `,tpad=stop_mode=clone:stop_duration=${hold.toFixed(2)}` : "";
-    const base = `[${i}:v]${windows[i].crop}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,setpts=PTS-STARTPTS${Math.abs(windows[i].saturation - 1) > 0.005 ? `,hue=s=${windows[i].saturation.toFixed(3)}` : ""}`;
-    const end = `${freeze}[v${i}]`;
-    if (blurs[i] > 0) {
-      // Blurred copy on top, fading out over soften seconds: the clip opens as soft as the one before ends.
-      const d = windows[i].soften.toFixed(2);
-      filters.push(
-        `${base},split[sh${i}][so${i}]`,
-        `[so${i}]gblur=sigma=${blurs[i].toFixed(2)}[bl${i}]`,
-        `[bl${i}][sh${i}]blend=all_expr='A*(1-min(1,T/${d}))+B*min(1,T/${d})'${end}`,
-      );
-    } else {
-      filters.push(`${base}${end}`);
-    }
-    filters.push(
-      info.hasAudio
-        ? `[${i}:a]atrim=end=${info.duration.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume=${(clipVolume * windows[i].volume).toFixed(3)}${edges(i)}${hold > 0.05 && i === infos.length - 1 ? `,apad=pad_dur=${hold.toFixed(2)}` : ""}[a${i}]`
-        : `anullsrc=r=48000:cl=stereo,atrim=duration=${(info.duration + (i === infos.length - 1 ? hold : 0)).toFixed(2)}[a${i}]`,
-    );
-  });
-  let input = clips.length;
-  const vOut = infos.map((_, i) => `[v${i}]`);
-  const aOut = infos.map((_, i) => `[a${i}]`);
-  inserts.forEach((x, j) => {
-    args.push("-i", x.file);
-    const end = (x.at + x.seconds).toFixed(3);
-    filters.push(
-      `[${input}:v]trim=start=${x.from.toFixed(3)}:duration=${x.seconds.toFixed(3)},setpts=PTS-STARTPTS+${x.at.toFixed(3)}/TB,${x.crop}` +
-        `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24[iv${j}]`,
-      `${vOut[x.k]}[iv${j}]overlay=enable='between(t,${x.at.toFixed(3)},${end})':eof_action=pass[ov${j}]`,
-    );
-    vOut[x.k] = `[ov${j}]`;
-    if (x.hasAudio && x.volume > 0) {
-      const ms = Math.round(x.at * 1000);
-      filters.push(
-        `[${input}:a]atrim=start=${x.from.toFixed(3)}:duration=${x.seconds.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume=${x.volume},adelay=${ms}|${ms}[ia${j}]`,
-        `${aOut[x.k]}[ia${j}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[oa${j}]`,
-      );
-      aOut[x.k] = `[oa${j}]`;
-    }
-    input++;
-  });
+
   let watermarkNote: string | undefined;
   let markDir = "";
   let markBox: { cx: number; cy: number; r: number } | null = null;
   if (o.remove_watermark) {
     markDir = mkdtempSync(join(tmpdir(), "flow-mark-"));
     const mask = join(markDir, "mark.pgm");
-    const samples = clips.slice(0, userClips).flatMap((file, i) => {
+    let samples = clips.slice(0, userClips).flatMap((file, i) => {
       const vf = `${windows[i].crop}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`;
       const span = windows[i].to - windows[i].from;
       const n = Math.max(6, Math.min(24, Math.round(span * 1.5)));
       return Array.from({ length: n }, (_, j) => ({ file, at: windows[i].from + (span * (j + 0.5)) / n, vf }));
     });
+    if (samples.length > 96) {
+      const step = samples.length / 96;
+      samples = Array.from({ length: 96 }, (_, k) => samples[Math.min(samples.length - 1, Math.floor(k * step))]);
+    }
     markBox = await watermarkMask(samples, width, height, mask, o.watermark_margin ?? 0);
-    if (markBox) {
-      filters.push(`${infos.map((_, i) => `${vOut[i]}${aOut[i]}`).join("")}concat=n=${clips.length}:v=1:a=1[vraw][clipaudio]`);
-      filters.push(`[vraw]removelogo=filename=${mask.replace(/[\\:']/g, "\\$&")}[v]`);
-      watermarkNote = "watermark painted out";
-    } else {
-      filters.push(`${infos.map((_, i) => `${vOut[i]}${aOut[i]}`).join("")}concat=n=${clips.length}:v=1:a=1[v][clipaudio]`);
-      watermarkNote = "no corner watermark found; nothing painted out";
-    }
-  } else {
-    filters.push(`${infos.map((_, i) => `${vOut[i]}${aOut[i]}`).join("")}concat=n=${clips.length}:v=1:a=1[v][clipaudio]`);
+    watermarkNote = markBox ? "watermark painted out" : "no corner watermark found; nothing painted out";
   }
-
-  let picture = "[v]";
-  if (o.end_hold?.fade) {
-    const total = infos.reduce((sum, i) => sum + i.duration, 0) + hold;
-    filters.push(`[v]fade=t=out:st=${(total - o.end_hold.fade).toFixed(3)}:d=${o.end_hold.fade.toFixed(3)}[vfade]`);
-    picture = "[vfade]";
-  }
-  const mix = ["[clipaudio]"];
-  if (o.music) {
-    args.push("-stream_loop", "-1", "-i", o.music);
-    const curve = musicCurve(o.music_curve);
-    filters.push(`[${input}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${o.music_volume}${curve}[music]`);
-    mix.push("[music]");
-    input++;
-  }
-  if (o.voiceover) {
-    args.push("-i", o.voiceover);
-    if (o.music && o.duck_music) {
-      filters.push(
-        `[${input}:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[vo][side]`,
-        `[music][side]sidechaincompress=threshold=0.02:ratio=6:attack=60:release=500[ducked]`,
-      );
-      mix[mix.indexOf("[music]")] = "[ducked]";
-    } else {
-      filters.push(`[${input}:a]aresample=48000,aformat=channel_layouts=stereo[vo]`);
-    }
-    mix.push("[vo]");
-  }
-  const level = o.loudness !== undefined ? `loudnorm=I=${Math.min(-9, Math.max(-30, o.loudness))}:TP=-1.5:LRA=11,aresample=48000` : "anull";
-  filters.push(mix.length > 1 ? `${mix.join("")}amix=inputs=${mix.length}:duration=first:dropout_transition=0:normalize=0,${level}[a]` : `[clipaudio]${level}[a]`);
 
   const output = out;
-  args.push(
-    "-filter_complex", filters.join(";"),
-    "-map", picture, "-map", "[a]",
-    "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
-    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-    output,
-  );
+  const CHUNK_SIZE = Math.max(2, Number(process.env.FLOW_MCP_ASSEMBLE_CHUNK ?? 20));
+  let metaDir = "";
+  let chunkWork = "";
   try {
-    await run(FFMPEG, args, { maxBuffer: 32 * 1024 * 1024 });
+    let metaFile: string | undefined;
+    if (o.chapters?.length) {
+      metaDir = mkdtempSync(join(tmpdir(), "flow-meta-"));
+      metaFile = join(metaDir, "chapters.txt");
+      writeChapterMetadata(o.chapters, totalDuration, metaFile);
+    }
+
+    const buildClipNode = (
+      i: number,
+      inputIdx: number,
+      argsList: string[],
+      filtersList: string[],
+      vTag: string,
+      aTag: string,
+    ) => {
+      const info = infos[i];
+      const win = windows[i];
+      if (win.trimmed) argsList.push("-ss", win.from.toFixed(3), "-t", (win.to - win.from).toFixed(3));
+      argsList.push("-i", clips[i]);
+      const freeze = hold > 0.05 && i === infos.length - 1 ? `,tpad=stop_mode=clone:stop_duration=${hold.toFixed(2)}` : "";
+      const base = `[${inputIdx}:v]${win.crop}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,setpts=PTS-STARTPTS${Math.abs(win.saturation - 1) > 0.005 ? `,hue=s=${win.saturation.toFixed(3)}` : ""}`;
+      const end = `${freeze}${vTag}`;
+      if (blurs[i] > 0) {
+        const d = win.soften.toFixed(2);
+        filtersList.push(
+          `${base},split[sh${inputIdx}][so${inputIdx}]`,
+          `[so${inputIdx}]gblur=sigma=${blurs[i].toFixed(2)}[bl${inputIdx}]`,
+          `[bl${inputIdx}][sh${inputIdx}]blend=all_expr='A*(1-min(1,T/${d}))+B*min(1,T/${d})'${end}`,
+        );
+      } else {
+        filtersList.push(`${base}${end}`);
+      }
+      filtersList.push(
+        info.hasAudio
+          ? `[${inputIdx}:a]atrim=end=${info.duration.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume=${(clipVolume * win.volume).toFixed(3)}${edges(i)}${hold > 0.05 && i === infos.length - 1 ? `,apad=pad_dur=${hold.toFixed(2)}` : ""}${aTag}`
+          : `anullsrc=r=48000:cl=stereo,atrim=duration=${(info.duration + (i === infos.length - 1 ? hold : 0)).toFixed(2)}${aTag}`,
+      );
+    };
+
+    const appendAudioMix = (baseAudioLabel: string, inputStart: number, argsList: string[], filtersList: string[]): string => {
+      let idx = inputStart;
+      const mix = [baseAudioLabel];
+      if (o.music) {
+        argsList.push("-stream_loop", "-1", "-i", o.music);
+        const curve = musicCurve(o.music_curve);
+        filtersList.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${o.music_volume}${curve}[music]`);
+        mix.push("[music]");
+        idx++;
+      }
+      if (o.voiceover) {
+        argsList.push("-i", o.voiceover);
+        if (o.music && o.duck_music) {
+          filtersList.push(
+            `[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[vo][side]`,
+            `[music][side]sidechaincompress=threshold=0.02:ratio=6:attack=60:release=500[ducked]`,
+          );
+          mix[mix.indexOf("[music]")] = "[ducked]";
+        } else {
+          filtersList.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo[vo]`);
+        }
+        mix.push("[vo]");
+        idx++;
+      }
+      const level = o.loudness !== undefined ? `loudnorm=I=${Math.min(-9, Math.max(-30, o.loudness))}:TP=-1.5:LRA=11,aresample=48000` : "anull";
+      filtersList.push(mix.length > 1 ? `${mix.join("")}amix=inputs=${mix.length}:duration=first:dropout_transition=0:normalize=0,${level}[a]` : `${baseAudioLabel}${level}[a]`);
+      return "[a]";
+    };
+
+    if (clips.length <= CHUNK_SIZE) {
+      const args: string[] = ["-y"];
+      const filters: string[] = [];
+      infos.forEach((_, i) => buildClipNode(i, i, args, filters, `[v${i}]`, `[a${i}]`));
+      let input = clips.length;
+      const vOut = infos.map((_, i) => `[v${i}]`);
+      const aOut = infos.map((_, i) => `[a${i}]`);
+      inserts.forEach((x, j) => {
+        args.push("-i", x.file);
+        const end = (x.at + x.seconds).toFixed(3);
+        filters.push(
+          `[${input}:v]trim=start=${x.from.toFixed(3)}:duration=${x.seconds.toFixed(3)},setpts=PTS-STARTPTS+${x.at.toFixed(3)}/TB,${x.crop}` +
+            `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24[iv${j}]`,
+          `${vOut[x.k]}[iv${j}]overlay=enable='between(t,${x.at.toFixed(3)},${end})':eof_action=pass[ov${j}]`,
+        );
+        vOut[x.k] = `[ov${j}]`;
+        if (x.hasAudio && x.volume > 0) {
+          const ms = Math.round(x.at * 1000);
+          filters.push(
+            `[${input}:a]atrim=start=${x.from.toFixed(3)}:duration=${x.seconds.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume=${x.volume},adelay=${ms}|${ms}[ia${j}]`,
+            `${aOut[x.k]}[ia${j}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[oa${j}]`,
+          );
+          aOut[x.k] = `[oa${j}]`;
+        }
+        input++;
+      });
+      if (markBox) {
+        const mask = join(markDir, "mark.pgm");
+        filters.push(`${infos.map((_, i) => `${vOut[i]}${aOut[i]}`).join("")}concat=n=${clips.length}:v=1:a=1[vraw][clipaudio]`);
+        filters.push(`[vraw]removelogo=filename=${mask.replace(/[\\:']/g, "\\$&")}[v]`);
+      } else {
+        filters.push(`${infos.map((_, i) => `${vOut[i]}${aOut[i]}`).join("")}concat=n=${clips.length}:v=1:a=1[v][clipaudio]`);
+      }
+      let picture = "[v]";
+      if (o.end_hold?.fade) {
+        filters.push(`[v]fade=t=out:st=${(totalDuration - o.end_hold.fade).toFixed(3)}:d=${o.end_hold.fade.toFixed(3)}[vfade]`);
+        picture = "[vfade]";
+      }
+      const audio = appendAudioMix("[clipaudio]", input, args, filters);
+      if (metaFile) args.push("-i", metaFile);
+      const nextInput = input + (o.music ? 1 : 0) + (o.voiceover ? 1 : 0);
+      args.push(
+        "-filter_complex", filters.join(";"),
+        "-map", picture, "-map", audio,
+        ...(metaFile ? ["-map_metadata", String(nextInput)] : []),
+        "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        output,
+      );
+      await run(FFMPEG, args, { maxBuffer: 32 * 1024 * 1024 });
+    } else {
+      // Feature-length chunked assembly: render CHUNK_SIZE clips per sub-graph, then stitch with concat demuxer.
+      chunkWork = mkdtempSync(join(tmpdir(), "flow-chunks-"));
+      const chunkFiles: string[] = [];
+      for (let start = 0; start < clips.length; start += CHUNK_SIZE) {
+        const end = Math.min(clips.length, start + CHUNK_SIZE);
+        const count = end - start;
+        const cArgs: string[] = ["-y"];
+        const cFilters: string[] = [];
+        for (let local = 0; local < count; local++) {
+          buildClipNode(start + local, local, cArgs, cFilters, `[v${local}]`, `[a${local}]`);
+        }
+        let cInput = count;
+        const vOut = Array.from({ length: count }, (_, local) => `[v${local}]`);
+        const aOut = Array.from({ length: count }, (_, local) => `[a${local}]`);
+        inserts
+          .filter((x) => x.k >= start && x.k < end)
+          .forEach((x, j) => {
+            const lk = x.k - start;
+            cArgs.push("-i", x.file);
+            const xEnd = (x.at + x.seconds).toFixed(3);
+            cFilters.push(
+              `[${cInput}:v]trim=start=${x.from.toFixed(3)}:duration=${x.seconds.toFixed(3)},setpts=PTS-STARTPTS+${x.at.toFixed(3)}/TB,${x.crop}` +
+                `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24[iv${j}]`,
+              `${vOut[lk]}[iv${j}]overlay=enable='between(t,${x.at.toFixed(3)},${xEnd})':eof_action=pass[ov${j}]`,
+            );
+            vOut[lk] = `[ov${j}]`;
+            if (x.hasAudio && x.volume > 0) {
+              const ms = Math.round(x.at * 1000);
+              cFilters.push(
+                `[${cInput}:a]atrim=start=${x.from.toFixed(3)}:duration=${x.seconds.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume=${x.volume},adelay=${ms}|${ms}[ia${j}]`,
+                `${aOut[lk]}[ia${j}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[oa${j}]`,
+              );
+              aOut[lk] = `[oa${j}]`;
+            }
+            cInput++;
+          });
+        cFilters.push(`${Array.from({ length: count }, (_, local) => `${vOut[local]}${aOut[local]}`).join("")}concat=n=${count}:v=1:a=1[cv][ca]`);
+        const chunkFile = join(chunkWork, `chunk-${String(chunkFiles.length).padStart(4, "0")}.mp4`);
+        cArgs.push(
+          "-filter_complex", cFilters.join(";"),
+          "-map", "[cv]", "-map", "[ca]",
+          "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p", "-r", "24",
+          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+          chunkFile,
+        );
+        await run(FFMPEG, cArgs, { maxBuffer: 32 * 1024 * 1024 });
+        chunkFiles.push(chunkFile);
+      }
+
+      const concatList = join(chunkWork, "chunks.ffconcat");
+      writeFileSync(concatList, ["ffconcat version 1.0", ...chunkFiles.map((f) => `file '${basename(f)}'`)].join("\n") + "\n", "utf8");
+      const needVideoFilter = Boolean(markBox || o.end_hold?.fade);
+      const needAudioMix = Boolean(o.music || o.voiceover || o.loudness !== undefined);
+
+      if (!needVideoFilter && !needAudioMix) {
+        const fArgs = ["-y", "-f", "concat", "-safe", "0", "-i", concatList];
+        if (metaFile) fArgs.push("-i", metaFile, "-map", "0", "-map_metadata", "1");
+        else fArgs.push("-map", "0");
+        fArgs.push("-c", "copy", "-movflags", "+faststart", output);
+        await run(FFMPEG, fArgs, { maxBuffer: 32 * 1024 * 1024 });
+      } else {
+        const fArgs = ["-y", "-f", "concat", "-safe", "0", "-i", concatList];
+        const fFilters: string[] = [];
+        let picture = "0:v";
+        if (needVideoFilter) {
+          let vCur = "[0:v]";
+          if (markBox) {
+            const mask = join(markDir, "mark.pgm");
+            fFilters.push(`${vCur}removelogo=filename=${mask.replace(/[\\:']/g, "\\$&")}[vm]`);
+            vCur = "[vm]";
+          }
+          if (o.end_hold?.fade) {
+            fFilters.push(`${vCur}fade=t=out:st=${(totalDuration - o.end_hold.fade).toFixed(3)}:d=${o.end_hold.fade.toFixed(3)}[vf]`);
+            vCur = "[vf]";
+          }
+          picture = vCur;
+        }
+        let audio = "0:a";
+        if (needAudioMix) {
+          audio = appendAudioMix("[0:a]", 1, fArgs, fFilters);
+        }
+        const metaIdx = 1 + (o.music ? 1 : 0) + (o.voiceover ? 1 : 0);
+        if (metaFile) fArgs.push("-i", metaFile);
+        if (fFilters.length) fArgs.push("-filter_complex", fFilters.join(";"));
+        fArgs.push("-map", picture, "-map", audio);
+        if (metaFile) fArgs.push("-map_metadata", String(metaIdx));
+        fArgs.push(
+          ...(needVideoFilter ? ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"] : ["-c:v", "copy"]),
+          ...(needAudioMix ? ["-c:a", "aac", "-b:a", "192k"] : ["-c:a", "copy"]),
+          "-movflags", "+faststart",
+          output,
+        );
+        await run(FFMPEG, fArgs, { maxBuffer: 32 * 1024 * 1024 });
+      }
+    }
   } catch (err) {
     const e = err as NodeJS.ErrnoException & { stderr?: string };
     throw new Error(e.code === "ENOENT" ? `ffmpeg is not installed (${FFMPEG_HINT}).` : `ffmpeg failed: ${(e.stderr ?? String(e)).slice(-600)}`);
   } finally {
     if (markDir) rmSync(markDir, { recursive: true, force: true });
+    if (metaDir) rmSync(metaDir, { recursive: true, force: true });
+    if (chunkWork) rmSync(chunkWork, { recursive: true, force: true });
   }
   if (markBox) {
-    const ghosts = await ghostMarks(output, width, height, markBox);
-    if (ghosts.length) {
-      // The same filled-sparkle fill as the main mark, moved onto each copy and switched on only while it shows: a box
-      // fill (delogo) left a visible smudged rectangle on the wet floor.
-      const dir = mkdtempSync(join(tmpdir(), "flow-ghost-"));
-      const R = markBox.r + 6 * (Math.min(width, height) / 1080);
-      const steps = ghosts.map((g, n) => {
-        const mask = Buffer.alloc(width * height);
-        for (let y = Math.floor(g.y - R - 2); y <= Math.ceil(g.y + R + 2); y++) for (let x = Math.floor(g.x - R - 2); x <= Math.ceil(g.x + R + 2); x++) {
-          if (x < 0 || y < 0 || x >= width || y >= height) continue;
-          const ax = Math.abs(x - g.x) / R, ay = Math.abs(y - g.y) / R;
-          if (Math.cbrt(ax * ax) + Math.cbrt(ay * ay) <= 1.15) mask[y * width + x] = 255;
+    if (totalDuration > 300) {
+      watermarkNote = "watermark painted out (brief ghost-copy scan skipped on films over 5 minutes)";
+    } else {
+      const ghosts = await ghostMarks(output, width, height, markBox);
+      if (ghosts.length) {
+        // The same filled-sparkle fill as the main mark, moved onto each copy and switched on only while it shows: a box
+        // fill (delogo) left a visible smudged rectangle on the wet floor.
+        const dir = mkdtempSync(join(tmpdir(), "flow-ghost-"));
+        const R = markBox.r + 6 * (Math.min(width, height) / 1080);
+        const steps = ghosts.map((g, n) => {
+          const mask = Buffer.alloc(width * height);
+          for (let y = Math.floor(g.y - R - 2); y <= Math.ceil(g.y + R + 2); y++) for (let x = Math.floor(g.x - R - 2); x <= Math.ceil(g.x + R + 2); x++) {
+            if (x < 0 || y < 0 || x >= width || y >= height) continue;
+            const ax = Math.abs(x - g.x) / R, ay = Math.abs(y - g.y) / R;
+            if (Math.cbrt(ax * ax) + Math.cbrt(ay * ay) <= 1.15) mask[y * width + x] = 255;
+          }
+          const file = join(dir, `ghost-${n}.pgm`);
+          writeFileSync(file, Buffer.concat([Buffer.from(`P5\n${width} ${height}\n255\n`), mask]));
+          return `removelogo=filename=${file.replace(/[\\:']/g, "\\$&")}:enable='between(t,${g.at.toFixed(2)},${g.to.toFixed(2)})'`;
+        });
+        const fixed = output.replace(/\.mp4$/, "") + "-ghosts.mp4";
+        try {
+          await run(FFMPEG, ["-y", "-v", "error", "-i", output, "-map_chapters", "0", "-vf", steps.join(","), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", fixed], { maxBuffer: 32 * 1024 * 1024 });
+          renameSync(fixed, output);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
         }
-        const file = join(dir, `ghost-${n}.pgm`);
-        writeFileSync(file, Buffer.concat([Buffer.from(`P5\n${width} ${height}\n255\n`), mask]));
-        return `removelogo=filename=${file.replace(/[\\:']/g, "\\$&")}:enable='between(t,${g.at.toFixed(2)},${g.to.toFixed(2)})'`;
-      });
-      const fixed = output.replace(/\.mp4$/, "") + "-ghosts.mp4";
-      try {
-        await run(FFMPEG, ["-y", "-v", "error", "-i", output, "-vf", steps.join(","), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", fixed], { maxBuffer: 32 * 1024 * 1024 });
-        renameSync(fixed, output);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
+        watermarkNote = `watermark painted out, plus ${ghosts.length} brief second cop${ghosts.length === 1 ? "y" : "ies"} at ${ghosts.map((g) => `${g.at.toFixed(1)}-${g.to.toFixed(1)} s`).join(", ")}`;
       }
-      watermarkNote = `watermark painted out, plus ${ghosts.length} brief second cop${ghosts.length === 1 ? "y" : "ies"} at ${ghosts.map((g) => `${g.at.toFixed(1)}-${g.to.toFixed(1)} s`).join(", ")}`;
     }
   }
   // One loudnorm pass is held back by its true-peak ceiling: Three Tiers asked for -14 and came out at -14.9. Measure
@@ -597,7 +808,7 @@ export async function assemble(o: AssembleOptions): Promise<{ output: string; cl
     if (lufs !== undefined && Math.abs(lufs - target) > 0.3) {
       const fixed = output.replace(/\.mp4$/, "") + "-level.mp4";
       await run(FFMPEG, [
-        "-y", "-i", output, "-c:v", "copy",
+        "-y", "-i", output, "-map_chapters", "0", "-c:v", "copy",
         "-af", `volume=${(target - lufs).toFixed(2)}dB,alimiter=limit=0.84:level=false:attack=2:release=50`,
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", fixed,
       ], { maxBuffer: 32 * 1024 * 1024 });
@@ -606,10 +817,272 @@ export async function assemble(o: AssembleOptions): Promise<{ output: string; cl
     }
   }
   return {
-    output, clips, duration: infos.reduce((sum, i) => sum + i.duration, 0) + hold, held_last_frame: Number(hold.toFixed(2)),
+    output, clips, duration: totalDuration, held_last_frame: Number(hold.toFixed(2)),
     ...(lufs !== undefined ? { loudness: Number(lufs.toFixed(1)) } : {}),
     ...(watermarkNote ? { watermark: watermarkNote } : {}),
   };
+}
+
+export interface ReelEntry {
+  file: string;
+  title: string;
+  intertitle?: string;
+  intertitle_seconds?: number;
+  sub_chapters?: { title: string; offset: number; duration: number }[];
+}
+
+export interface ConcatReelsOptions {
+  dir: string;
+  reels: ReelEntry[];
+  output_name: string;
+  title_card?: { text: string; seconds?: number };
+  end_card?: { text: string; seconds?: number };
+  dip_seconds?: number;
+  music?: string;
+  music_volume?: number;
+  music_curve?: { at: number; volume: number }[];
+  voiceover?: string;
+  duck_music?: boolean;
+  loudness?: number;
+  size?: string;
+  stream_copy?: boolean;
+}
+
+// Stitches assembled scenes/acts into an act reel or final feature master with O(1) memory, dip-to-black transitions,
+// optional cinema intertitles, and embedded MP4 chapter markers.
+export async function concatReels(o: ConcatReelsOptions): Promise<{
+  output: string;
+  duration: number;
+  reels: number;
+  chapters: ChapterMark[];
+  loudness?: number;
+}> {
+  if (!o.reels.length) throw new Error("No reels given to concatenate.");
+  mkdirSync(o.dir, { recursive: true });
+  for (const r of o.reels) if (!existsSync(r.file)) throw new Error(`Reel file not found: ${r.file}`);
+  if (o.music && !existsSync(o.music)) throw new Error(`Music file not found: ${o.music}`);
+  if (o.voiceover && !existsSync(o.voiceover)) throw new Error(`Voiceover file not found: ${o.voiceover}`);
+
+  const out = join(o.dir, o.output_name.replace(/[^\w.-]+/g, "_").replace(/(\.mp4)?$/, ".mp4"));
+  const infos = await mapLimit(o.reels, 8, (r) => probe(r.file));
+  const biggest = infos.reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a));
+  const asked = o.size?.match(/^(\d{2,4})x(\d{2,4})$/);
+  const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+  const width = even(asked ? Number(asked[1]) : biggest.width);
+  const height = even(asked ? Number(asked[2]) : biggest.height);
+
+  const dip = Math.min(2.5, Math.max(0, o.dip_seconds ?? 0));
+  const hasCards = Boolean(o.title_card?.text.trim() || o.end_card?.text.trim() || o.reels.some((r) => r.intertitle?.trim()));
+  const hasAudioMix = Boolean(o.music || o.voiceover || o.loudness !== undefined);
+  const canStreamCopy = Boolean(o.stream_copy && !hasCards && dip === 0 && !hasAudioMix);
+  if (o.stream_copy && !canStreamCopy) {
+    throw new Error("stream_copy cannot be combined with title/end cards, intertitles, dip_seconds, music, voiceover, or loudness.");
+  }
+  if (canStreamCopy) {
+    const mismatch = infos.find((info) => info.width !== infos[0].width || info.height !== infos[0].height);
+    if (mismatch) {
+      throw new Error(`Reels have mixed sizes (${infos[0].width}x${infos[0].height} vs ${mismatch.width}x${mismatch.height}); omit stream_copy to normalize them.`);
+    }
+  }
+
+  const work = mkdtempSync(join(tmpdir(), "flow-reels-"));
+  try {
+    const chapters: ChapterMark[] = [];
+    const segFiles: string[] = [];
+    let cursor = 0;
+
+    const makeCardSegment = async (text: string, seconds: number, idx: number): Promise<string> => {
+      const png = join(work, `card-${idx}.png`);
+      await renderEndCard(text, width, height, undefined, png);
+      const mp4 = join(work, `seg-${String(segFiles.length).padStart(4, "0")}.mp4`);
+      const fadeIn = dip > 0 ? Math.min(dip, seconds / 3) : 0;
+      const fadeOut = dip > 0 ? Math.min(dip, seconds / 3) : 0;
+      const vf = [
+        "fps=24",
+        "format=yuv420p",
+        ...(fadeIn > 0 ? [`fade=t=in:st=0:d=${fadeIn.toFixed(3)}`] : []),
+        ...(fadeOut > 0 ? [`fade=t=out:st=${Math.max(0, seconds - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`] : []),
+      ].join(",");
+      await run(FFMPEG, [
+        "-y", "-v", "error", "-loop", "1", "-t", seconds.toFixed(2), "-i", png,
+        "-f", "lavfi", "-t", seconds.toFixed(2), "-i", "anullsrc=r=48000:cl=stereo",
+        "-vf", vf, "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", mp4,
+      ]);
+      segFiles.push(mp4);
+      cursor += seconds;
+      return mp4;
+    };
+
+    if (o.title_card?.text.trim()) {
+      const sec = Math.min(15, Math.max(1, o.title_card.seconds ?? 3));
+      const start = cursor;
+      await makeCardSegment(o.title_card.text, sec, 0);
+      chapters.push({ title: o.title_card.text.trim().split("\n")[0], start, end: cursor });
+    }
+
+    if (canStreamCopy) {
+      o.reels.forEach((r, i) => {
+        const start = cursor;
+        const dur = infos[i].duration;
+        if (r.sub_chapters?.length) {
+          for (const sub of r.sub_chapters) {
+            chapters.push({ title: sub.title, start: start + sub.offset, end: start + sub.offset + sub.duration });
+          }
+        } else {
+          chapters.push({ title: r.title, start, end: start + dur });
+        }
+        cursor += dur;
+      });
+      const list = join(work, "reels.ffconcat");
+      writeFileSync(list, ["ffconcat version 1.0", ...o.reels.map((r) => `file '${r.file.replace(/'/g, "'\\''")}'`)].join("\n") + "\n", "utf8");
+      const meta = join(work, "chapters.txt");
+      writeChapterMetadata(chapters, cursor, meta);
+      await run(FFMPEG, [
+        "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list, "-i", meta,
+        "-map", "0", "-map_metadata", "1", "-c", "copy", "-movflags", "+faststart", out,
+      ], { maxBuffer: 32 * 1024 * 1024 });
+      return { output: out, duration: Number(cursor.toFixed(2)), reels: o.reels.length, chapters };
+    }
+
+    for (let i = 0; i < o.reels.length; i++) {
+      const r = o.reels[i];
+      const info = infos[i];
+      if (r.intertitle?.trim()) {
+        const sec = Math.min(15, Math.max(1, r.intertitle_seconds ?? 2.5));
+        const cardStart = cursor;
+        await makeCardSegment(r.intertitle, sec, i + 1);
+        chapters.push({ title: r.intertitle.trim().split("\n")[0], start: cardStart, end: cursor });
+      }
+      const reelStart = cursor;
+      const dur = info.duration;
+      const segFile = join(work, `seg-${String(segFiles.length).padStart(4, "0")}.mp4`);
+      const fadeIn = dip > 0 ? Math.min(dip, dur / 3) : 0;
+      const fadeOut = dip > 0 ? Math.min(dip, dur / 3) : 0;
+      const vf = [
+        `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+        `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
+        "setsar=1",
+        "fps=24",
+        "setpts=PTS-STARTPTS",
+        ...(fadeIn > 0 ? [`fade=t=in:st=0:d=${fadeIn.toFixed(3)}`] : []),
+        ...(fadeOut > 0 ? [`fade=t=out:st=${Math.max(0, dur - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`] : []),
+      ].join(",");
+      const af = [
+        `atrim=end=${dur.toFixed(3)}`,
+        "asetpts=PTS-STARTPTS",
+        "aresample=48000",
+        "aformat=channel_layouts=stereo",
+        ...(fadeIn > 0 ? [`afade=t=in:d=${fadeIn.toFixed(3)}`] : []),
+        ...(fadeOut > 0 ? [`afade=t=out:st=${Math.max(0, dur - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`] : []),
+      ].join(",");
+      const segArgs = ["-y", "-v", "error", "-i", r.file];
+      if (info.hasAudio) {
+        segArgs.push("-vf", vf, "-af", af);
+      } else {
+        segArgs.push(
+          "-f", "lavfi", "-t", dur.toFixed(3), "-i", "anullsrc=r=48000:cl=stereo",
+          "-filter_complex", `[0:v]${vf}[v];[1:a]atrim=duration=${dur.toFixed(3)}[a]`,
+          "-map", "[v]", "-map", "[a]",
+        );
+      }
+      segArgs.push(
+        "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p", "-r", "24",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", segFile,
+      );
+      await run(FFMPEG, segArgs, { maxBuffer: 32 * 1024 * 1024 });
+      segFiles.push(segFile);
+      if (r.sub_chapters?.length) {
+        for (const sub of r.sub_chapters) {
+          chapters.push({ title: sub.title, start: reelStart + sub.offset, end: reelStart + sub.offset + sub.duration });
+        }
+      } else if (!r.intertitle?.trim()) {
+        chapters.push({ title: r.title, start: reelStart, end: reelStart + dur });
+      } else {
+        // Intertitle already opened the act/section chapter; extend its end through the reel unless sub-chapters exist.
+        chapters[chapters.length - 1].end = reelStart + dur;
+      }
+      cursor += dur;
+    }
+
+    if (o.end_card?.text.trim()) {
+      const sec = Math.min(15, Math.max(1, o.end_card.seconds ?? 3));
+      const start = cursor;
+      await makeCardSegment(o.end_card.text, sec, o.reels.length + 2);
+      chapters.push({ title: "Credits", start, end: cursor });
+    }
+
+    const list = join(work, "segs.ffconcat");
+    writeFileSync(list, ["ffconcat version 1.0", ...segFiles.map((f) => `file '${basename(f)}'`)].join("\n") + "\n", "utf8");
+    const meta = join(work, "chapters.txt");
+    writeChapterMetadata(chapters, cursor, meta);
+
+    if (!hasAudioMix) {
+      await run(FFMPEG, [
+        "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list, "-i", meta,
+        "-map", "0", "-map_metadata", "1", "-c", "copy", "-movflags", "+faststart", out,
+      ], { maxBuffer: 32 * 1024 * 1024 });
+      return { output: out, duration: Number(cursor.toFixed(2)), reels: o.reels.length, chapters };
+    }
+
+    const fArgs = ["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list];
+    const fFilters: string[] = [];
+    const mix = ["[0:a]"];
+    let idx = 1;
+    if (o.music) {
+      fArgs.push("-stream_loop", "-1", "-i", o.music);
+      const curve = musicCurve(o.music_curve);
+      fFilters.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${o.music_volume ?? 0.25}${curve}[music]`);
+      mix.push("[music]");
+      idx++;
+    }
+    if (o.voiceover) {
+      fArgs.push("-i", o.voiceover);
+      if (o.music && o.duck_music) {
+        fFilters.push(
+          `[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[vo][side]`,
+          `[music][side]sidechaincompress=threshold=0.02:ratio=6:attack=60:release=500[ducked]`,
+        );
+        mix[mix.indexOf("[music]")] = "[ducked]";
+      } else {
+        fFilters.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo[vo]`);
+      }
+      mix.push("[vo]");
+      idx++;
+    }
+    const level = o.loudness !== undefined ? `loudnorm=I=${Math.min(-9, Math.max(-30, o.loudness))}:TP=-1.5:LRA=11,aresample=48000` : "anull";
+    fFilters.push(mix.length > 1 ? `${mix.join("")}amix=inputs=${mix.length}:duration=first:dropout_transition=0:normalize=0,${level}[a]` : `[0:a]${level}[a]`);
+    fArgs.push("-i", meta, "-filter_complex", fFilters.join(";"), "-map", "0:v", "-map", "[a]", "-map_metadata", String(idx), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out);
+    await run(FFMPEG, fArgs, { maxBuffer: 32 * 1024 * 1024 });
+
+    let lufs: number | undefined;
+    if (o.loudness !== undefined) {
+      const target = Math.min(-9, Math.max(-30, o.loudness));
+      lufs = await integratedLoudness(out);
+      if (lufs !== undefined && Math.abs(lufs - target) > 0.3) {
+        const fixed = out.replace(/\.mp4$/, "") + "-level.mp4";
+        await run(FFMPEG, [
+          "-y", "-i", out, "-map_chapters", "0", "-c:v", "copy",
+          "-af", `volume=${(target - lufs).toFixed(2)}dB,alimiter=limit=0.84:level=false:attack=2:release=50`,
+          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", fixed,
+        ], { maxBuffer: 32 * 1024 * 1024 });
+        renameSync(fixed, out);
+        lufs = await integratedLoudness(out);
+      }
+    }
+    return {
+      output: out,
+      duration: Number(cursor.toFixed(2)),
+      reels: o.reels.length,
+      chapters,
+      ...(lufs !== undefined ? { loudness: Number(lufs.toFixed(1)) } : {}),
+    };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { stderr?: string };
+    throw new Error(e.code === "ENOENT" ? `ffmpeg is not installed (${FFMPEG_HINT}).` : `ffmpeg could not stitch reels: ${(e.stderr ?? String(e)).slice(-600)}`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 }
 
 async function integratedLoudness(file: string): Promise<number | undefined> {

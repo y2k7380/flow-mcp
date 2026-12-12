@@ -4,12 +4,15 @@ Local MCP server (stdio, TypeScript) that drives Google Flow in a dedicated Chro
 (`playwright-core`, `connectOverCDP` on port 9333). No extension. Goal: feature parity with
 OmniFlow (lingoflow.pro/omniflow), using subscription credits instead of the API.
 
-- `src/chrome.ts` launch/attach Chrome · `src/flow.ts` UI driver · `src/queue.ts` paced job queue
-- `src/core.ts` all tool logic + zod shapes (LocalCore) · `src/server.ts` localhost HTTP API + Studio page ·
-  `src/remote.ts` RemoteCore (used when another process owns port 8787) · `src/index.ts` MCP tools · `src/studio.ts` standalone panel
-- `studio/index.html` Studio UI (single file, vanilla JS, mobile-first) · `src/chain.ts`, `src/assemble.ts` ffmpeg ·
-  `src/techniques.ts` presets · `src/playbook.ts` guidance returned by `flow_status`
-- Test: `node scripts/e2e.mjs <project> '<scenes json>'` (spends credits unless scenes are images)
+- `src/chrome.ts` launch/attach Chrome · `src/flow.ts` UI driver · `src/queue.ts` persistent pausable/budgeted queue
+- `src/core.ts` all tool logic + zod shapes (LocalCore) · `src/server.ts` headless localhost JSON IPC ·
+  `src/remote.ts` RemoteCore (used when another MCP process owns port 8787) · `src/index.ts` MCP server (35 tools)
+- `src/feature.ts` feature bible & runtime/credit estimation · `src/explorer.ts` Nano Banana 3 Shot Explorer ·
+  `src/characters.ts` character visual & vocal consistency bible · `src/autopilot.ts` `flow_auto_film` orchestrator
+- `src/chain.ts`, `src/assemble.ts` chunked ffmpeg + MP4 chapters · `src/kokoro.ts`, `src/gemini.ts` long-form TTS ·
+  `src/captions.ts` whisper.cpp captions · `src/techniques.ts` presets · `src/playbook.ts` guidance returned by `flow_status`
+- Tests & scripts: `npm test` (`scripts/test-feature.mjs`), `npm run test:pipeline` (`scripts/test-pipeline.mjs`),
+  `npm run test:live` (`scripts/test-live-free.mjs`), `npm run demo` (`scripts/build-prototype.mjs`)
 
 ## Rules
 
@@ -825,3 +828,21 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
   agent set to 2.1, a 4:5 batch -> agent switched to 3, images 1817x2272 (2.1 gave 928x1152), 3 of 3 in order.
   The user's Flow tab disappeared during testing on 2026-12-07 AND 2026-12-08 (no MCP code closes tabs); both times
   it was reopened on Flow's home page with PUT <cdp>/json/new.
+- PURE MCP SERVER & FEATURE-FILM PIPELINE (2026-12-12):
+  - Flow Studio web UI (`studio/index.html`), `src/studio.ts`, launchers (`Flow Studio.command` / `.cmd`), and panel-only
+    routes/methods (`GET /`, `GET /media`, `POST /api/upload`, `set_key`, `discard`, `caption_preview`, `caption_setup`,
+    `saveGeminiKey`, `openUrl`) were removed so `flow-mcp` runs strictly as a local MCP server (35 tools).
+    `src/server.ts` + `src/remote.ts` keep minimal headless localhost JSON IPC (`GET /api/health`, `POST /api/<method>` with
+    `x-flow-token`) so multiple MCP clients share one Chrome tab and `JobQueue` safely.
+  - Feature-length production pipeline: `src/feature.ts`, persistent pausable/budgeted `~/.flow-mcp/queue.json`, chunked
+    FFmpeg scene/act/master assembly (`src/assemble.ts`) with MP4 chapters & `-14 LUFS`, long-form Kokoro/Gemini narration
+    chunking, bounded-RAM WAV scanning in `src/captions.ts`, plus latest Dec 2026 Flow features (Omni 1.2 Flash Extend hops,
+    start+end keyframes, Nano Banana 3 14 shapes + 2:3 poster, Flow Agent + Collection ZIP, auto free <=10s 1080p, restyle).
+  - Project tools (`flow_new_project`, `flow_projects`), Nano Banana 3 Shot Explorer (`src/explorer.ts`, `flow_shot_explorer`),
+    Character & Voice Consistency (`src/characters.ts`, `flow_character_profile` / `flow_character_sheet` / `flow_character_audit`),
+    and full automatic one-prompt movie mode (`src/autopilot.ts`, `flow_auto_film`, `flow_auto_status` with optional Gemini
+    screenplay or built-in 3-act fallback and FFmpeg Ken Burns free animatic).
+  - Live Flow fixes verified against real UI: Flow's character voice picker supports only 15 stock voices (`Achernar`..`Iapetus`,
+    NOT `Kore`), so `resolveFlowVoice()` maps Gemini-only names (e.g. `Kore` -> `Erinome`); `pickAspect()` retries and polls
+    inside `flow-agent-panel`; `character_sheet` and `<=4`-angle `shot_explorer` default to `exact` mode with `exact` fallback
+    in `AutoPilot`; `feature_shoot({ phase: "cast" })` skips already-created Flow characters.

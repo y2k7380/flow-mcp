@@ -3,7 +3,7 @@
 // time a line is spoken; every take after that starts in well under a second.
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { HOME_DIR } from "./chrome.js";
@@ -37,37 +37,111 @@ export const KOKORO_VOICES = GRADED.map(([name, label, grade]) => ({
 
 export const kokoroReady = () => existsSync(join(CACHE, MODEL, "onnx", "model.onnx"));
 
+// Splits arbitrarily long scripts into TTS-safe chunks along paragraph, sentence, then word boundaries.
+export function splitNarrationText(text: string, maxChars = 2000): string[] {
+  const clean = text.replace(/\r\n/g, "\n").trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const splitLarge = (piece: string): string[] => {
+    if (piece.length <= maxChars) return [piece];
+    const units = piece.split(/(?<=[.!?。！？])\s+|\n+/).filter(Boolean);
+    const out: string[] = [];
+    let cur = "";
+    const pushPiece = (part: string) => {
+      if (part.length <= maxChars) {
+        if (!cur) cur = part;
+        else if (cur.length + 1 + part.length <= maxChars) cur += ` ${part}`;
+        else { out.push(cur); cur = part; }
+        return;
+      }
+      const words = part.split(/\s+/).filter(Boolean);
+      for (const w of words) {
+        if (w.length > maxChars) {
+          if (cur) { out.push(cur); cur = ""; }
+          for (let i = 0; i < w.length; i += maxChars) out.push(w.slice(i, i + maxChars));
+        } else if (!cur) {
+          cur = w;
+        } else if (cur.length + 1 + w.length <= maxChars) {
+          cur += ` ${w}`;
+        } else {
+          out.push(cur);
+          cur = w;
+        }
+      }
+    };
+    for (const u of units) pushPiece(u);
+    if (cur) out.push(cur);
+    return out;
+  };
+
+  const paragraphs = clean.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let cur = "";
+  for (const para of paragraphs) {
+    for (const sub of splitLarge(para)) {
+      if (!cur) cur = sub;
+      else if (cur.length + 2 + sub.length <= maxChars) cur += `\n\n${sub}`;
+      else { chunks.push(cur); cur = sub; }
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+
 // One take at a time: two first-time takes at once would download the model twice into the same folder.
 let queue: Promise<unknown> = Promise.resolve();
 
-export function speakWithKokoro(text: string, voice: string, target: string, speed = 1): Promise<{ output: string; duration: number }> {
+export function speakWithKokoro(text: string, voice: string, target: string, speed = 1): Promise<{ output: string; duration: number; chunks?: number }> {
   if (!KOKORO_VOICES.some((v) => v.name === voice))
     throw new Error(`Kokoro has no voice "${voice}". Pick one of: ${KOKORO_VOICES.map((v) => v.name).join(", ")}.`);
+  const chunks = splitNarrationText(text, 2000);
+  if (!chunks.length) throw new Error("Narration text is empty.");
   const take = queue.then(async () => {
     const stem = target.replace(/\.\w+$/, "");
-    const jobFile = stem + ".kokoro.json";
-    const raw = stem + ".kokoro.wav";
     const firstTime = !kokoroReady();
     mkdirSync(CACHE, { recursive: true });
-    writeFileSync(jobFile, JSON.stringify({ text, voice, speed, out: raw, cache: CACHE, model: MODEL }), "utf8");
-    try {
-      await run(process.execPath, [WORKER, jobFile], { timeout: firstTime ? 20 * 60_000 : 5 * 60_000, maxBuffer: 16 * 1024 * 1024 }).catch(
+    const tempFiles: string[] = [];
+    const runChunk = async (chunkText: string, outWav: string, isFirst: boolean) => {
+      const jobFile = `${outWav}.json`;
+      tempFiles.push(jobFile, outWav);
+      writeFileSync(jobFile, JSON.stringify({ text: chunkText, voice, speed, out: outWav, cache: CACHE, model: MODEL }), "utf8");
+      await run(process.execPath, [WORKER, jobFile], { timeout: isFirst ? 20 * 60_000 : 5 * 60_000, maxBuffer: 16 * 1024 * 1024 }).catch(
         (err: Error & { stderr?: string }) => {
           const detail = String(err.stderr || err.message).trim().split("\n").filter(Boolean).at(-1) ?? "no detail";
           throw new Error(
-            firstTime
+            isFirst
               ? `Kokoro needs its voice model the first time (${KOKORO_MB} MB, downloaded once) and that failed: ${detail}. Check the internet connection and try again.`
               : `Kokoro could not record this line: ${detail}`,
           );
         },
       );
-      await run(FFMPEG, ["-y", "-i", raw, "-af", "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", "-ac", "2", target]);
+    };
+    try {
+      if (chunks.length === 1) {
+        const raw = stem + ".kokoro.wav";
+        await runChunk(chunks[0], raw, firstTime);
+        await run(FFMPEG, ["-y", "-i", raw, "-af", "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", "-ac", "2", target]);
+      } else {
+        const wavs: string[] = [];
+        for (let i = 0; i < chunks.length; i++) {
+          const wav = `${stem}.chunk-${String(i).padStart(3, "0")}.wav`;
+          await runChunk(chunks[i], wav, firstTime && i === 0);
+          wavs.push(wav);
+        }
+        const concatFile = `${stem}.chunks.ffconcat`;
+        tempFiles.push(concatFile);
+        writeFileSync(concatFile, ["ffconcat version 1.0", ...wavs.map((w) => `file '${basename(w)}'`)].join("\n") + "\n", "utf8");
+        await run(FFMPEG, [
+          "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", concatFile,
+          "-af", "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", "-ac", "2", target,
+        ], { maxBuffer: 32 * 1024 * 1024 });
+      }
     } finally {
-      rmSync(jobFile, { force: true });
-      rmSync(raw, { force: true });
+      for (const f of tempFiles) rmSync(f, { force: true });
     }
     const { stdout } = await run(FFPROBE, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", target]);
-    return { output: target, duration: Number(stdout.trim()) };
+    return { output: target, duration: Number(stdout.trim()), ...(chunks.length > 1 ? { chunks: chunks.length } : {}) };
   });
   queue = take.catch(() => undefined);
   return take;
